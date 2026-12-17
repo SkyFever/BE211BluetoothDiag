@@ -35,7 +35,11 @@
 #include "firmware.hpp"
 #include "hci.hpp"
 
-#define DLOG(fmt, ...) IOLog("BE211BTDiag: " fmt "\n", ##__VA_ARGS__)
+// IOLog output did not show up in dmesg or log show on the test machine, so
+// every line also goes into the "DiagLog" ioreg property (last 64 lines).
+#define DLOG(fmt, ...) do { char _line[192]; \
+    snprintf(_line, sizeof(_line), "BE211BTDiag: " fmt, ##__VA_ARGS__); \
+    IOLog("%s\n", _line); appendLog(_line); } while (0)
 
 namespace {
 constexpr uint32_t kPCIID = 0xe4768086U;        // 8086:E476 Scorpius PTL-H404
@@ -136,6 +140,13 @@ class BE211BluetoothDiag : public IOService {
     IOLock *lock = nullptr;
     bool stopping = false, ran = false;
     unsigned pmOffset = 0;
+    OSArray *diagLog = nullptr;
+    void appendLog(const char *line) {
+        if (!diagLog) return;
+        if (diagLog->getCount() >= 64) diagLog->removeObject(0);
+        if (auto str = OSString::withCString(line)) { diagLog->setObject(str); str->release(); }
+        setProperty("DiagLog", diagLog);
+    }
     void run();
     void diagnose();
     void phase(const char *key, const char *value) { setProperty(key, value); DLOG("%s = %s", key, value); }
@@ -152,7 +163,8 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-2 (fw boot only, no bluetoothd, contiguous DMA)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-3 (fw boot only, no bluetoothd, waits for ROM alive)");
+    diagLog = OSArray::withCapacity(64);
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
 
     uint8_t bytes[256] = {};
@@ -215,7 +227,12 @@ void BE211BluetoothDiag::cleanup() {
     if (device) { device->release(); device = nullptr; }
 }
 void BE211BluetoothDiag::stop(IOService *provider) { cleanup(); IOService::stop(provider); }
-void BE211BluetoothDiag::free() { cleanup(); if (lock) { IOLockFree(lock); lock = nullptr; } IOService::free(); }
+void BE211BluetoothDiag::free() {
+    cleanup();
+    if (lock) { IOLockFree(lock); lock = nullptr; }
+    if (diagLog) { diagLog->release(); diagLog = nullptr; }
+    IOService::free();
+}
 
 void BE211BluetoothDiag::diagnose() {
     phase("DiagPhase", "starting");
@@ -243,6 +260,10 @@ void BE211BluetoothDiag::diagnose() {
     num("DSBRValue", dsbr); setProperty("DSBRSource", dsbrSource);
     setProperty("DSBRCommand", dsbrCmd, sizeof(dsbrCmd));
     unsigned force = 0; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
+    // be211bt_dbgwifi=1: current Linux default for this chip. Firmware traces go
+    // to the Wi-Fi debug block, and no host debug buffer is given (mode 6, addr 0).
+    unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
+    setProperty("DebugOutputMode", dbgWifi ? "wifi-dbgc (mode 6, no host buffer)" : "host-dram (mode 1, 16x256 KB)");
 
     // Wake the function to D0 if firmware left it in D3hot.
     if (pmOffset) {
@@ -274,6 +295,11 @@ void BE211BluetoothDiag::diagnose() {
         auto frag = static_cast<uint8_t *>(b[3].mem->getBytesNoCopy());
         BTLayout::build(meta, b[0].address, b[1].address, b[2].address, frag, b[3].address, buffers->dbg[0].address);
         for (unsigned i = 0; i < 16; i++) BTLayout::put(frag, 16 + 12 * i, buffers->dbg[i].address, 8);
+        if (dbgWifi) {   // ctx_info: dbgc_addr @112, dbgc_size @120, dbg_output_mode bits 4..7 of dword @124
+            BTLayout::put(meta + BTLayout::CTX, 112, 0, 8);
+            BTLayout::put(meta + BTLayout::CTX, 120, 0, 4);
+            BTLayout::put(meta + BTLayout::CTX, 124, 0x60, 4);
+        }
         for (unsigned i = 0; i < 4; i++) if (b[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
         for (unsigned i = 0; i < 16; i++) if (buffers->dbg[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
         num("DMAMetadataAddress", b[0].address, 64); num("DMATXAddress", b[1].address, 64);
@@ -320,16 +346,40 @@ void BE211BluetoothDiag::diagnose() {
         mmio.write(0x2800, 0xffffffffU); mmio.write(0x2808, 0xffffffffU);
         const unsigned causes[] = { 0, 1, 32, 35, 37 };
         for (unsigned c : causes) mmio.byte(0x2880 + c, 0x80);
-        mmio.write(0x280c, ~1U);
+        mmio.write(0x280c, ~(1U | 8U | 32U));   // Linux unmasks GP0, HW exception and FW trigger
         if (!irq->arm()) return "irq-arm-failed";
 
         phase("DiagPhase", "starting-ROM");
         started = true;
+        const BTGP0 gp0Before = irq->snapshot();
         bool romReady = BTROM::start(mmio, b[0].address + BTLayout::CTX);
         num("ROMBootStage", mmio.read(0x108));
         num("ROMImageResponse", mmio.read(0x12c));
         num("ROMFunctionControl", mmio.read(0x24));
+        DLOG("ROM start: ready=%d stage=0x%08x func=0x%08x", romReady, mmio.read(0x108), mmio.read(0x24));
         if (!romReady) return "rom-start-failed-or-timeout";
+
+        // On ScP the ROM bit (0) is already set before the ROM is alive (bit 23):
+        // DIAG-2 read 0x00010001, and the alive GP0 came later with 0x20db0001.
+        // Doorbells rung before that are lost. Linux enable_bt() waits for the
+        // GP0 alive interrupt before start_rx() and the first command; do the same.
+        phase("DiagPhase", "waiting-for-ROM-alive");
+        unsigned aliveWait = 0; const char *aliveSource = nullptr; uint32_t aliveStage = 0;
+        for (; aliveWait < 3000; aliveWait += 5) {
+            BTGP0 now = irq->snapshot();
+            if (now.generation > gp0Before.generation) { aliveSource = "GP0-interrupt"; aliveStage = now.stage; break; }
+            IOSleep(5);
+        }
+        if (!aliveSource) {
+            uint32_t s = mmio.read(0x108);
+            if (s != 0xffffffffU && (s & (1U << 23))) { aliveSource = "ALIVE-bit-polled-no-interrupt"; aliveStage = s; }
+        }
+        num("ROMAliveWaitMS", aliveWait); num("ROMAliveStage", aliveStage);
+        setProperty("ROMAliveSource", aliveSource ? aliveSource : "timeout");
+        DLOG("ROM alive: %s after %u ms, stage=0x%08x", aliveSource ? aliveSource : "timeout", aliveWait, aliveStage);
+        if (!aliveSource) return "ROM-alive-timeout (no GP0 interrupt, ALIVE bit not set)";
+        if (aliveStage == 0xffffffffU || (aliveStage & 0x6c00)) return "ROM-alive-reports-error-or-lockdown";
+        if (!(aliveStage & 1)) return "ROM-alive-without-ROM-stage";
 
         io = new BTDiagDevice{{mapping}, irq};
         if (!io) return "state-allocation-failed";
@@ -427,12 +477,29 @@ void BE211BluetoothDiag::diagnose() {
     };
 
     const char *result = transaction();
+    // Queue state at the end: index arrays the device writes (cr_*) and the host
+    // writes (tr_*), host cursors, and the cause/status registers.
+    if (hci && mapping && mapping->getVirtualAddress() && mapping->getLength() >= 0x3000) {
+        BTMMIO mmio{mapping};
+        auto m = reinterpret_cast<volatile uint8_t *>(buffers->block[0].mem->getBytesNoCopy());
+        auto u16 = [&](unsigned o) -> uint32_t { return uint32_t(m[o]) | (uint32_t(m[o + 1]) << 8); };
+        uint32_t q[16] = {
+            u16(BTLayout::TRH), u16(BTLayout::TRH + 2), u16(BTLayout::TRT), u16(BTLayout::TRT + 2),
+            u16(BTLayout::CRH), u16(BTLayout::CRH + 2), u16(BTLayout::CRT), u16(BTLayout::CRT + 2),
+            hci->txHead, hci->rxPost, hci->rxTail,
+            mmio.read(0x2800), mmio.read(0x2808), mmio.read(0x180), mmio.read(0x110), mmio.read(0x12c) };
+        setProperty("HCIQueueSnapshot", q, sizeof(q));
+        DLOG("queues: trh %u/%u trt %u/%u crh %u/%u crt %u/%u sw tx %u post %u tail %u",
+             q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10]);
+        DLOG("regs: fh 0x%08x hw 0x%08x mbox 0x%08x ipc 0x%08x img 0x%08x stage 0x%08x",
+             q[11], q[12], q[13], q[14], q[15], mmio.read(0x108));
+    }
     phase("FirmwarePhase", result);
     if (hci) {
         num("HCICommandCount", hci->commands); num("HCIEventCount", hci->events);
         num("HCILastOpcode", hci->lastOpcode); num("HCILastStatus", hci->lastStatus);
         num("HCITotalWaitMS", hci->slept);
-        if (hci->error) setProperty("HCIError", hci->error);
+        if (hci->error) { setProperty("HCIError", hci->error); DLOG("HCI error %s after opcode 0x%04x", hci->error, hci->lastOpcode); }
         if (hci->lastVendorLength) setProperty("LastVendorEvent", hci->lastVendor, hci->lastVendorLength);
     }
     if (io) num("RXPackets", io->packets);

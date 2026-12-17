@@ -45,7 +45,7 @@ jobs:
           k=build/Release/BE211BluetoothDiag.kext
           file "$k/Contents/MacOS/BE211BluetoothDiag"
           plutil -lint "$k/Contents/Info.plist"
-          nm -um "$k/Contents/MacOS/BE211BluetoothDiag" | head -80
+          nm -um "$k/Contents/MacOS/BE211BluetoothDiag" > build/Release/undefined-symbols.txt; wc -l build/Release/undefined-symbols.txt
           echo "${GITHUB_SHA}" > build/Release/source-commit.txt
 
       - uses: actions/upload-artifact@v4

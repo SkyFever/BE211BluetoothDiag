@@ -23,7 +23,10 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
-#include "dma.hpp"
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOMapper.h>
+#include <kern/task.h>
 #include "layout.hpp"
 #include "irq.hpp"
 #include "rom.hpp"
@@ -86,7 +89,45 @@ struct BTDiagDevice {
     void packet(unsigned, const volatile uint8_t *, unsigned) { ++packets; }
 };
 
-struct BTBuffers { BTDMA block[5]; };
+// One physically contiguous, 128-byte aligned DMA block.
+// BE201Bluetooth's allocator relied on VT-d to make IOVM space contiguous.
+// With no IOMMU (DeviceDMAHasMapper = No, as on this machine) a plain
+// IOBufferMemoryDescriptor of 128 KB+ splits into several physical segments,
+// so the buffers must be allocated physically contiguous, like itlwm does.
+struct BTDiagDMA {
+    IOBufferMemoryDescriptor *mem = nullptr; IODMACommand *cmd = nullptr;
+    uint64_t address = 0; IOReturn result = kIOReturnSuccess; unsigned segments = 0;
+    const char *phase = "unallocated";
+    bool allocate(unsigned size, IOMapper *mapper) {
+        mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+                  kIODirectionInOut | kIOMemoryPhysicallyContiguous, size, 0xFFFFFFFFFFFFF000ULL);
+        if (!mem) { phase = "contiguous-buffer-allocation-failed"; return false; }
+        bzero(mem->getBytesNoCopy(), size);
+        cmd = IODMACommand::withSpecification(IODMACommand::OutputHost64, 64, size, IODMACommand::kMapped, 0, 128, mapper);
+        if (!cmd) { phase = "dma-command-allocation-failed"; return false; }
+        result = cmd->setMemoryDescriptor(mem);
+        if (result != kIOReturnSuccess) { phase = "dma-prepare-failed"; return false; }
+        UInt64 offset = 0; UInt32 count = 1; IODMACommand::Segment64 seg = {};
+        result = cmd->gen64IOVMSegments(&offset, &seg, &count);
+        segments = count;
+        if (result != kIOReturnSuccess) { phase = "segment-generation-failed"; return false; }
+        if (count != 1 || offset != size || seg.fLength != size || !seg.fIOVMAddr || (seg.fIOVMAddr & 127)) {
+            phase = "not-one-aligned-complete-segment"; return false;
+        }
+        address = seg.fIOVMAddr; phase = "prepared"; return true;
+    }
+    IOReturn release() {
+        IOReturn r = kIOReturnSuccess;
+        if (cmd) { r = cmd->clearMemoryDescriptor(); cmd->release(); cmd = nullptr; }
+        if (mem) { mem->release(); mem = nullptr; }
+        address = 0; return r;
+    }
+    ~BTDiagDMA() { release(); }
+};
+// block: 0 = metadata/context (4 KB), 1 = TX 32x4 KB, 2 = RX 64x4 KB, 3 = debug fragment table.
+// dbg: the 4 MB firmware debug area as 16 separate 256 KB chunks, each listed
+// in the fragment table, so no 4 MB contiguous allocation is needed.
+struct BTBuffers { BTDiagDMA block[4]; BTDiagDMA dbg[16]; };
 
 class BE211BluetoothDiag : public IOService {
     OSDeclareDefaultStructors(BE211BluetoothDiag)
@@ -111,7 +152,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-1 (fw boot only, no bluetoothd)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-2 (fw boot only, no bluetoothd, contiguous DMA)");
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
 
     uint8_t bytes[256] = {};
@@ -217,16 +258,26 @@ void BE211BluetoothDiag::diagnose() {
     setProperty("DeviceDMAHasMapper", mapper != nullptr);
     IOMemoryMap *mapping = nullptr; BTPCIIRQ *irq = nullptr; BTDiagDevice *io = nullptr; BTHCI<BTDiagDevice> *hci = nullptr;
     bool touched = false, started = false, quiescent = false;
-    const unsigned sizes[] = { 4096, 131072, 262144, 4194304, 4096 };
+    const unsigned sizes[] = { 4096, 131072, 262144, 4096 };
 
     auto transaction = [&]() -> const char * {
         if (!buffers) return "allocation-failed";
-        for (unsigned i = 0; i < 5; i++) if (!buffers->block[i].allocate(sizes[i], mapper)) return "dma-allocation-failed";
+        auto dmaFail = [&](unsigned index, BTDiagDMA &d) -> const char * {
+            num("DMAFailureBuffer", index); setProperty("DMAFailurePhase", d.phase);
+            num("DMAIOReturn", uint32_t(d.result)); num("DMASegmentCount", d.segments);
+            return "dma-allocation-failed (see DMAFailurePhase)";
+        };
+        for (unsigned i = 0; i < 4; i++) if (!buffers->block[i].allocate(sizes[i], mapper)) return dmaFail(i, buffers->block[i]);
+        for (unsigned i = 0; i < 16; i++) if (!buffers->dbg[i].allocate(262144, mapper)) return dmaFail(10 + i, buffers->dbg[i]);
         auto &b = buffers->block;
         auto meta = static_cast<uint8_t *>(b[0].mem->getBytesNoCopy());
-        auto frag = static_cast<uint8_t *>(b[4].mem->getBytesNoCopy());
-        BTLayout::build(meta, b[0].address, b[1].address, b[2].address, frag, b[4].address, b[3].address);
-        for (unsigned i = 0; i < 5; i++) if (b[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
+        auto frag = static_cast<uint8_t *>(b[3].mem->getBytesNoCopy());
+        BTLayout::build(meta, b[0].address, b[1].address, b[2].address, frag, b[3].address, buffers->dbg[0].address);
+        for (unsigned i = 0; i < 16; i++) BTLayout::put(frag, 16 + 12 * i, buffers->dbg[i].address, 8);
+        for (unsigned i = 0; i < 4; i++) if (b[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
+        for (unsigned i = 0; i < 16; i++) if (buffers->dbg[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
+        num("DMAMetadataAddress", b[0].address, 64); num("DMATXAddress", b[1].address, 64);
+        num("DMARXAddress", b[2].address, 64); num("DMADebugFragmentAddress", b[3].address, 64);
 
         device->setBusMasterEnable(false);
         device->setMemoryEnable(true);

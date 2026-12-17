@@ -145,7 +145,9 @@ class BE211BluetoothDiag : public IOService {
         if (!diagLog) return;
         if (diagLog->getCount() >= 64) diagLog->removeObject(0);
         if (auto str = OSString::withCString(line)) { diagLog->setObject(str); str->release(); }
-        setProperty("DiagLog", diagLog);
+        // Publish a fresh copy: the array in the registry is never changed after
+        // it is set, so a concurrent ioreg read can't see it mid-update.
+        if (auto copy = OSArray::withArray(diagLog)) { setProperty("DiagLog", copy); copy->release(); }
     }
     void run();
     void diagnose();
@@ -163,7 +165,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-3 (fw boot only, no bluetoothd, waits for ROM alive)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-4 (fw boot only, no bluetoothd, waits for ROM alive, staged)");
     diagLog = OSArray::withCapacity(64);
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
 
@@ -262,6 +264,12 @@ void BE211BluetoothDiag::diagnose() {
     unsigned force = 0; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
     // be211bt_dbgwifi=1: current Linux default for this chip. Firmware traces go
     // to the Wi-Fi debug block, and no host debug buffer is given (mode 6, addr 0).
+    // be211bt_stage: how far to go. 1 (default) = ROM alive + ROM version only,
+    // no firmware upload. 2 = also IML upload/boot/version + DSBR. 3 = everything.
+    unsigned stage = 1; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
+    if (stage < 1) stage = 1;
+    if (stage > 3) stage = 3;
+    num("StageLimit", stage);
     unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
     setProperty("DebugOutputMode", dbgWifi ? "wifi-dbgc (mode 6, no host buffer)" : "host-dram (mode 1, 16x256 KB)");
 
@@ -417,6 +425,7 @@ void BE211BluetoothDiag::diagnose() {
         if (rv.image == kImgOP) return "already-in-operational-firmware";
         if (rv.image != kImgBootloader) return "ROM-unexpected-image-type";
         if (rv.sbe != 1) return "ROM-not-ECDSA-secure-boot";
+        if (stage < 2) return "PASS-stage-1-ROM-version (be211bt_stage=2 loads IML)";
 
         BTFirmware::Plan imlPlan, opPlan;
         if (!BTFirmware::plan(btIML, sizeof(btIML), imlPlan) || !BTFirmware::plan(btOP, sizeof(btOP), opPlan)) return "SFI-structural-validation-failed";
@@ -440,6 +449,7 @@ void BE211BluetoothDiag::diagnose() {
         // unlock_policy==1) is not in linux-firmware; Linux skips it too.
         phase("FirmwarePhase", "DSBR");
         if (!h.command(0xfc0a, dsbrCmd, 2)) return "IML-DSBR-command-failed";
+        if (stage < 3) return "PASS-stage-2-IML-booted-and-DSBR (be211bt_stage=3 loads operational firmware)";
 
         phase("FirmwarePhase", "uploading-operational-image");
         h.secureSeen = h.secureOK = h.secureFailed = false;

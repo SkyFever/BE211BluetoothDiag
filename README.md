@@ -37,7 +37,9 @@ DSBR 해석은 Linux `btintel_uefi_get_dsbr`/`btintel_set_dsbr`와 같다: 5바�
 
 ```
 ioreg -rlw0 -c BE211BluetoothDiag
-log show --last boot --predicate 'eventMessage CONTAINS "BE211BTDiag"'
+sudo dmesg | grep BE211BTDiag
+# 안 나오면:
+log show --last boot --predicate 'process == "kernel"' | grep BE211BTDiag
 ```
 
 `FirmwarePhase`가 `PASS-operational-firmware-and-HCI-queries`이고 `BDAddress`가 나오면 성공.

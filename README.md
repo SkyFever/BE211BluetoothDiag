@@ -29,6 +29,7 @@ src/kmod.cpp                  kmod 엔트리
 | `be211bt_delay=N` | 시작 지연 초 (기본 10, 최대 120) |
 | `be211bt_dsbr=0xNN` | DSBR 값 강제. 기본은 NVRAM `UefiCnvCommonDSBR`를 직접 읽고, 없으면 0xB1 |
 | `be211bt_force=1` | 시작 시 컨트롤러가 idle이 아니어도 리셋하고 진행 |
+| `be211bt_dbgwifi=1` | 펌웨어 디버그 출력을 Wi-Fi 쪽으로 보내고 호스트 디버그 버퍼를 안 줌 (현재 Linux 기본값) |
 
 DSBR 해석은 Linux `btintel_uefi_get_dsbr`/`btintel_set_dsbr`와 같다: 5바이트 `{u8 header; le32 dsbr}`,
 명령 0xfc0a = `{dsbr & 1, (dsbr >> 4) & 0xF}`. 이 노트북 값 `00 b1 00 00 00` → dsbr 0xB1 → `{0x01, 0x0B}`.
@@ -37,13 +38,14 @@ DSBR 해석은 Linux `btintel_uefi_get_dsbr`/`btintel_set_dsbr`와 같다: 5바�
 
 ```
 ioreg -rlw0 -c BE211BluetoothDiag
-sudo dmesg | grep BE211BTDiag
-# 안 나오면:
-log show --last boot --predicate 'process == "kernel"' | grep BE211BTDiag
 ```
 
+이 머신에선 IOLog가 dmesg나 log show에 안 잡혀서, 로그 마지막 64줄을 ioreg `DiagLog` 속성에 같이 넣는다.
+
+`HCIQueueSnapshot`은 u32 16개: tr_hia tx/rx, tr_tia tx/rx, cr_hia tx/rx, cr_tia tx/rx, 호스트 txHead, rxPost, rxTail, FH 원인(0x2800), HW 원인(0x2808), MBOX 상태(0x180), IPC 상태(0x110), 이미지 응답(0x12c).
+
 `FirmwarePhase`가 `PASS-operational-firmware-and-HCI-queries`이고 `BDAddress`가 나오면 성공.
-실패하면 `FirmwarePhase`, `HCIError`, `DeviceWantsFirmware`, `ROMBootStage`, `GP0History`가 원인을 알려준다.
+실패하면 `FirmwarePhase`, `HCIError`, `DeviceWantsFirmware`, `ROMBootStage`, `ROMAliveSource`, `GP0History`, `DiagLog`가 원인을 알려준다.
 
 ## 라이선스
 

@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// BE211BluetoothDiag: firmware-boot-only diagnostic for the Intel BE211
+// (Scorpius Peak, ScP) PCIe Bluetooth function 8086:E476 on Panther Lake.
+//
+// What it does, once per boot, about 10 seconds after matching:
+//   ROM version -> IML upload/boot -> DSBR -> OP upload/boot -> DDC
+//   -> Read BD_ADDR / Read Local Version -> clean reset and release.
+// Every step is published as an ioreg property and logged with IOLog.
+//
+// What it never does: no Apple Bluetooth classes, no bluetoothd injection,
+// no user client, no PLDR/_PRR (that would also reset the Wi-Fi side),
+// nothing to the Wi-Fi function 8086:E440.
+//
+// The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
+// unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
+// workflow. Only ScP-specific checks and the standalone flow live here.
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
+#include "dma.hpp"
+#include "layout.hpp"
+#include "irq.hpp"
+#include "rom.hpp"
+#include "startup-idle.hpp"
+#include "firmware-plan.hpp"
+#include "firmware.hpp"
+#include "hci.hpp"
+
+#define DLOG(fmt, ...) IOLog("BE211BTDiag: " fmt "\n", ##__VA_ARGS__)
+
+namespace {
+constexpr uint32_t kPCIID = 0xe4768086U;        // 8086:E476 Scorpius PTL-H404
+constexpr uint16_t kTopCNVi = 0x00a0;            // ScP (CNVi 0xA00, step 0)
+constexpr uint16_t kTopCNVr = 0x01a1;            // WhP2 (CNVr 0xA10, step 1)
+constexpr unsigned kHWPlatform = 0x37, kHWVariantScP = 0x1f;
+constexpr unsigned kImgBootloader = 1, kImgIML = 2, kImgOP = 3;
+// Value read on this machine with:
+//   nvram E65D8884-D4AF-4B20-8D03-772ECC3DA531:UefiCnvCommonDSBR
+//   -> %00%b1%00%00%00  (u8 header 0x00, le32 dsbr 0x000000b1)
+constexpr uint32_t kDefaultDSBR = 0xb1;
+const char *kDSBRKey = "E65D8884-D4AF-4B20-8D03-772ECC3DA531:UefiCnvCommonDSBR";
+
+// Find a TLV in a 0xfc05 Command Complete (event header 6 bytes).
+bool tlv(const uint8_t *e, unsigned size, unsigned type, uint32_t &out) {
+    if (size < 6) return false;
+    for (unsigned o = 6; o + 2 <= size;) {
+        unsigned t = e[o], n = e[o + 1]; o += 2;
+        if (n > size - o) return false;
+        if (t == type) {
+            out = 0;
+            for (unsigned i = 0; i < n && i < 4; i++) out |= uint32_t(e[o + i]) << (8 * i);
+            return true;
+        }
+        o += n;
+    }
+    return false;
+}
+unsigned variant(const BTFirmware::Version &v) { return (v.bt >> 16) & 63; }
+unsigned platform(const BTFirmware::Version &v) { return (v.bt >> 8) & 255; }
+}
+
+struct BTMMIO {
+    IOMemoryMap *map;
+    uint32_t read(unsigned off) { return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + off); }
+    void write(unsigned off, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + off) = value; OSSynchronizeIO(); }
+    void byte(unsigned off, uint8_t value) { *reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + off) = value; OSSynchronizeIO(); }
+    void sleep(unsigned ms) { IOSleep(ms); }
+    void barrier() { OSSynchronizeIO(); }
+};
+
+struct BTDiagDevice {
+    BTMMIO mmio; BTPCIIRQ *irq; unsigned packets = 0;
+    uint32_t read(unsigned o) { return mmio.read(o); }
+    void write(unsigned o, uint32_t v) { mmio.write(o, v); }
+    void sleep(unsigned n) { mmio.sleep(n); }
+    void barrier() { OSSynchronizeIO(); }
+    BTGP0 armBoot(unsigned b, uint8_t *m, uint64_t r) { return irq->armBoot(b, m, r); }
+    void cancelBoot() { irq->cancelBoot(); }
+    BTGP0 gp0Snapshot() { return irq->snapshot(); }
+    void packet(unsigned, const volatile uint8_t *, unsigned) { ++packets; }
+};
+
+struct BTBuffers { BTDMA block[5]; };
+
+class BE211BluetoothDiag : public IOService {
+    OSDeclareDefaultStructors(BE211BluetoothDiag)
+    IOPCIDevice *device = nullptr;
+    thread_call_t worker = nullptr;
+    IOLock *lock = nullptr;
+    bool stopping = false, ran = false;
+    unsigned pmOffset = 0;
+    void run();
+    void diagnose();
+    void phase(const char *key, const char *value) { setProperty(key, value); DLOG("%s = %s", key, value); }
+    void num(const char *key, uint64_t v, unsigned bits = 32) { setProperty(key, (unsigned long long)v, bits); }
+    void cleanup();
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+};
+OSDefineMetaClassAndStructors(BE211BluetoothDiag, IOService)
+
+bool BE211BluetoothDiag::start(IOService *provider) {
+    auto dev = OSDynamicCast(IOPCIDevice, provider);
+    if (!dev || dev->configRead32(0) != kPCIID) return false;
+    if (!IOService::start(provider)) return false;
+    setProperty("DiagVersion", "BE211-BT-DIAG-1 (fw boot only, no bluetoothd)");
+    setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
+
+    uint8_t bytes[256] = {};
+    for (unsigned off = 0; off < sizeof(bytes); off += 4) {
+        uint32_t v = dev->configRead32(off);
+        for (unsigned i = 0; i < 4; i++) bytes[off + i] = uint8_t(v >> (8 * i));
+    }
+    setProperty("PCIConfiguration", bytes, sizeof(bytes));
+    num("PCICommandAtStart", dev->configRead16(kIOPCIConfigCommand));
+    bool visited[256] = {};
+    uint8_t ptr = bytes[0x34];
+    for (unsigned n = 0; (bytes[6] & 0x10) && ptr && n < 48; n++) {
+        if (ptr < 0x40 || ptr > 0xfc || (ptr & 3) || visited[ptr]) { setProperty("CapabilityStatus", "malformed-or-cyclic"); break; }
+        visited[ptr] = true;
+        switch (bytes[ptr]) {
+            case 1: pmOffset = ptr; num("PMCapabilityOffset", ptr);
+                if (ptr <= 0xf8) num("PCIPowerStateAtStart", bytes[ptr + 4] & 3); break;
+            case 5: num("MSICapabilityOffset", ptr); break;
+            case 0x10: num("PCIeCapabilityOffset", ptr); break;
+            case 0x11: num("MSIXCapabilityOffset", ptr);
+                num("MSIXTableEntries", ((bytes[ptr + 2] | (bytes[ptr + 3] << 8)) & 0x7ff) + 1); break;
+        }
+        ptr = bytes[ptr + 1];
+    }
+
+    device = dev; device->retain();
+    lock = IOLockAlloc();
+    unsigned off = 0, delay = 10;
+    PE_parse_boot_argn("be211bt_off", &off, sizeof(off));
+    PE_parse_boot_argn("be211bt_delay", &delay, sizeof(delay));
+    if (delay > 120) delay = 120;
+    if (lock && !off) {
+        worker = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
+            static_cast<BE211BluetoothDiag *>(a)->run();
+        }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    if (off) phase("DiagPhase", "disabled-by-be211bt_off");
+    else if (!worker) phase("DiagPhase", "worker-setup-failed");
+    else {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(delay, kSecondScale, &deadline);
+        thread_call_enter_delayed(worker, deadline);
+        num("DiagDelaySeconds", delay);
+        phase("DiagPhase", "scheduled");
+    }
+    registerService();
+    return true;
+}
+
+void BE211BluetoothDiag::run() {
+    if (!lock) return;
+    IOLockLock(lock);
+    if (!stopping && !ran) { ran = true; diagnose(); }
+    IOLockUnlock(lock);
+}
+
+void BE211BluetoothDiag::cleanup() {
+    if (lock) { IOLockLock(lock); stopping = true; IOLockUnlock(lock); }
+    if (worker) { thread_call_cancel_wait(worker); thread_call_free(worker); worker = nullptr; }
+    if (device) { device->release(); device = nullptr; }
+}
+void BE211BluetoothDiag::stop(IOService *provider) { cleanup(); IOService::stop(provider); }
+void BE211BluetoothDiag::free() { cleanup(); if (lock) { IOLockFree(lock); lock = nullptr; } IOService::free(); }
+
+void BE211BluetoothDiag::diagnose() {
+    phase("DiagPhase", "starting");
+    if (device->isOpen() || !device->open(this)) { phase("DiagPhase", "pci-function-owned-by-another-driver"); return; }
+
+    // DSBR: boot-arg override > live NVRAM variable > value measured on this laptop.
+    uint32_t dsbr = kDefaultDSBR; const char *dsbrSource = "built-in-default-0xb1";
+    if (auto options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+        if (auto obj = options->copyProperty(kDSBRKey)) {
+            if (auto data = OSDynamicCast(OSData, obj)) {
+                if (data->getLength() == 5) {   // Linux: struct { u8 header; le32 dsbr; } __packed
+                    auto b = static_cast<const uint8_t *>(data->getBytesNoCopy());
+                    dsbr = uint32_t(b[1]) | (uint32_t(b[2]) << 8) | (uint32_t(b[3]) << 16) | (uint32_t(b[4]) << 24);
+                    dsbrSource = "nvram";
+                    setProperty("DSBRNVRAMRaw", data);
+                } else dsbrSource = "nvram-wrong-size-using-default";
+            }
+            obj->release();
+        }
+        options->release();
+    }
+    uint32_t dsbrArg = 0;
+    if (PE_parse_boot_argn("be211bt_dsbr", &dsbrArg, sizeof(dsbrArg))) { dsbr = dsbrArg; dsbrSource = "boot-arg"; }
+    uint8_t dsbrCmd[2] = { uint8_t(dsbr & 1), uint8_t((dsbr >> 4) & 0xf) };
+    num("DSBRValue", dsbr); setProperty("DSBRSource", dsbrSource);
+    setProperty("DSBRCommand", dsbrCmd, sizeof(dsbrCmd));
+    unsigned force = 0; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
+
+    // Wake the function to D0 if firmware left it in D3hot.
+    if (pmOffset) {
+        uint16_t pmcsr = device->configRead16(pmOffset + 4);
+        num("PCIPowerStateBefore", pmcsr & 3);
+        if (pmcsr & 3) { device->configWrite16(pmOffset + 4, pmcsr & ~3U); IOSleep(20); }
+        num("PCIPowerStateAfter", device->configRead16(pmOffset + 4) & 3);
+        if (device->configRead16(pmOffset + 4) & 3) { phase("DiagPhase", "could-not-enter-D0"); device->close(this); return; }
+    }
+
+    auto buffers = new BTBuffers;
+    auto mapper = IOMapper::copyMapperForDevice(device);
+    setProperty("DeviceDMAHasMapper", mapper != nullptr);
+    IOMemoryMap *mapping = nullptr; BTPCIIRQ *irq = nullptr; BTDiagDevice *io = nullptr; BTHCI<BTDiagDevice> *hci = nullptr;
+    bool touched = false, started = false, quiescent = false;
+    const unsigned sizes[] = { 4096, 131072, 262144, 4194304, 4096 };
+
+    auto transaction = [&]() -> const char * {
+        if (!buffers) return "allocation-failed";
+        for (unsigned i = 0; i < 5; i++) if (!buffers->block[i].allocate(sizes[i], mapper)) return "dma-allocation-failed";
+        auto &b = buffers->block;
+        auto meta = static_cast<uint8_t *>(b[0].mem->getBytesNoCopy());
+        auto frag = static_cast<uint8_t *>(b[4].mem->getBytesNoCopy());
+        BTLayout::build(meta, b[0].address, b[1].address, b[2].address, frag, b[4].address, b[3].address);
+        for (unsigned i = 0; i < 5; i++) if (b[i].cmd->synchronize(kIODirectionOut) != kIOReturnSuccess) return "initial-dma-sync-failed";
+
+        device->setBusMasterEnable(false);
+        device->setMemoryEnable(true);
+        if ((device->configRead16(kIOPCIConfigCommand) & 2) == 0) return "memory-enable-failed";
+        mapping = device->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+        if (!mapping || !mapping->getVirtualAddress() || mapping->getLength() < 0x3000) return "bar-mapping-failed";
+        num("BAR0Length", mapping->getLength(), 64);
+        BTMMIO mmio{mapping};
+        const unsigned regs[] = { 0x028, 0x09c, 0x024, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x12c, 0x180 };
+        const char *names[] = { "MMIO_HW_REV", "MMIO_RF_ID", "MMIO_FUNC_CTRL", "MMIO_BOOT_STAGE", "MMIO_IPC_CONTROL", "MMIO_IPC_STATUS",
+                                "MMIO_SLEEP_CONTROL", "MMIO_CI_ADDR_LO", "MMIO_CI_ADDR_HI", "MMIO_IMG_RESPONSE", "MMIO_MBOX_STATUS" };
+        for (unsigned i = 0; i < 11; i++) num(names[i], mmio.read(regs[i]));
+        if (mmio.read(0x024) == 0xffffffffU) return "registers-read-ffffffff";
+
+        auto idle = BE201Native::prepareIdle(mmio, touched);
+        if (idle == BE201Native::IdleResult::UnknownState) {
+            if (!force) return "controller-not-idle-at-start (boot-arg be211bt_force=1 resets it anyway)";
+            touched = true;
+            if (!BTROM::reset(mmio)) return "forced-reset-failed";
+            mmio.write(0x118, 0); mmio.write(0x11c, 0);
+            setProperty("ForcedResetFromUnknownState", true);
+        } else if (idle == BE201Native::IdleResult::ResetFailed) return "idle-recovery-reset-failed";
+        setProperty("IdleRecovered", idle == BE201Native::IdleResult::Recovered);
+
+        // Linux order: config_pcie -> reset -> IRQ setup -> enable_bt.
+        touched = true;
+        phase("DiagPhase", "initial-reset");
+        device->setBusMasterEnable(true);
+        if ((device->configRead16(kIOPCIConfigCommand) & 6) != 6) return "pci-enable-failed";
+        if (!BTROM::reset(mmio)) return "initial-reset-failed";
+        irq = new BTPCIIRQ;
+        if (!irq) return "irq-allocation-failed";
+        if (!irq->setup(device)) {
+            setProperty("IRQSetupFailure", irq->failurePhase());
+            uint64_t details[16]{}; irq->diagnostics(details);
+            setProperty("IRQSetupDetails", details, sizeof details);
+            return "irq-route-setup-failed";
+        }
+        mmio.write(0x2804, 0xffffffffU); mmio.write(0x280c, 0xffffffffU);
+        mmio.write(0x2800, 0xffffffffU); mmio.write(0x2808, 0xffffffffU);
+        const unsigned causes[] = { 0, 1, 32, 35, 37 };
+        for (unsigned c : causes) mmio.byte(0x2880 + c, 0x80);
+        mmio.write(0x280c, ~1U);
+        if (!irq->arm()) return "irq-arm-failed";
+
+        phase("DiagPhase", "starting-ROM");
+        started = true;
+        bool romReady = BTROM::start(mmio, b[0].address + BTLayout::CTX);
+        num("ROMBootStage", mmio.read(0x108));
+        num("ROMImageResponse", mmio.read(0x12c));
+        num("ROMFunctionControl", mmio.read(0x24));
+        if (!romReady) return "rom-start-failed-or-timeout";
+
+        io = new BTDiagDevice{{mapping}, irq};
+        if (!io) return "state-allocation-failed";
+        hci = new BTHCI<BTDiagDevice>(*io, meta, static_cast<uint8_t *>(b[1].mem->getBytesNoCopy()),
+                                      static_cast<uint8_t *>(b[2].mem->getBytesNoCopy()), b[1].address, b[2].address);
+        if (!hci) return "state-allocation-failed";
+        auto &h = *hci;
+        h.queues(); mmio.write(0x2804, ~3U);
+
+        auto version = [&](const char *name, BTFirmware::Version &v) -> bool {
+            const uint8_t param = 0xff;
+            if (!h.command(0xfc05, &param, 1)) return false;
+            setProperty(name, h.reply, h.replyLength);
+            return BTFirmware::version(h.reply, h.replyLength, v);
+        };
+        auto verify = [&](const char *name) -> bool {
+            bool ok = h.verification();
+            if (h.secureSeen) setProperty(name, h.secureEvent, sizeof(h.secureEvent));
+            return ok;
+        };
+
+        BTFirmware::Version rv;
+        if (!version("ROMVersionEvent", rv)) return "ROM-version-command-or-parse-failed";
+        char fwname[48];
+        snprintf(fwname, sizeof(fwname), "ibt-%04x-%04x", BTFirmware::top(rv.cnvi), BTFirmware::top(rv.cnvr));
+        setProperty("DeviceWantsFirmware", fwname);
+        num("ROMCNViTop", rv.cnvi); num("ROMCNVrTop", rv.cnvr); num("ROMCNViBT", rv.bt);
+        num("ROMImageType", rv.image); num("ROMSBEType", rv.sbe);
+        uint32_t apiLock = 0, unlockPolicy = 0;
+        if (tlv(h.reply, h.replyLength, 0x2b, apiLock)) num("ROMAPILock", apiLock);
+        if (tlv(h.reply, h.replyLength, 0x3c, unlockPolicy)) num("ROMUnlockPolicy", unlockPolicy);
+        DLOG("ROM: wants %s variant 0x%x platform 0x%x image %u sbe %u", fwname, variant(rv), platform(rv), rv.image, rv.sbe);
+        if (platform(rv) != kHWPlatform || variant(rv) != kHWVariantScP) return "ROM-not-ScP-variant";
+        if (BTFirmware::top(rv.cnvi) != kTopCNVi || BTFirmware::top(rv.cnvr) != kTopCNVr) return "ROM-wants-different-firmware (see DeviceWantsFirmware)";
+        if (rv.image == kImgOP) return "already-in-operational-firmware";
+        if (rv.image != kImgBootloader) return "ROM-unexpected-image-type";
+        if (rv.sbe != 1) return "ROM-not-ECDSA-secure-boot";
+
+        BTFirmware::Plan imlPlan, opPlan;
+        if (!BTFirmware::plan(btIML, sizeof(btIML), imlPlan) || !BTFirmware::plan(btOP, sizeof(btOP), opPlan)) return "SFI-structural-validation-failed";
+        num("IMLBootAddress", imlPlan.boot); num("OPBootAddress", opPlan.boot);
+
+        phase("FirmwarePhase", "uploading-IML");
+        h.secureSeen = h.secureOK = h.secureFailed = false;
+        if (!BTFirmware::upload(h, btIML, sizeof(btIML))) return "IML-upload-failed";
+        if (!verify("IMLSecureResultEvent")) return "IML-secure-verification-failed";
+        phase("FirmwarePhase", "booting-IML");
+        if (!h.boot(imlPlan.boot, 2)) return "IML-boot-failed";
+        BTFirmware::Version iv;
+        if (!version("IMLVersionEvent", iv)) return "IML-version-command-or-parse-failed";
+        num("IMLImageType", iv.image); setProperty("IMLFirmwareID", iv.id);
+        if (tlv(h.reply, h.replyLength, 0x2b, apiLock)) num("IMLAPILock", apiLock);
+        if (tlv(h.reply, h.replyLength, 0x3c, unlockPolicy)) num("IMLUnlockPolicy", unlockPolicy);
+        if (variant(iv) != kHWVariantScP || iv.image != kImgIML) return "IML-version-mismatch";
+        if (strcmp(iv.id, "pci")) return "IML-reports-unexpected-firmware-ID (see IMLFirmwareID)";
+        setProperty("IMLBooted", true);
+        // Linux sends DSBR in the IML stage for ScP. unlocker.sfi (api_lock &&
+        // unlock_policy==1) is not in linux-firmware; Linux skips it too.
+        phase("FirmwarePhase", "DSBR");
+        if (!h.command(0xfc0a, dsbrCmd, 2)) return "IML-DSBR-command-failed";
+
+        phase("FirmwarePhase", "uploading-operational-image");
+        h.secureSeen = h.secureOK = h.secureFailed = false;
+        if (!BTFirmware::upload(h, btOP, sizeof(btOP))) return "OP-upload-failed";
+        if (!verify("OPSecureResultEvent")) return "OP-secure-verification-failed";
+        phase("FirmwarePhase", "booting-operational-image");
+        if (!h.boot(opPlan.boot, 4)) return "OP-boot-or-D0-handshake-failed";
+        BTFirmware::Version ov;
+        if (!version("OPVersionEvent", ov)) return "OP-version-command-or-parse-failed";
+        num("OPImageType", ov.image); setProperty("OPFirmwareID", ov.id);
+        if (ov.image != kImgOP || variant(ov) != kHWVariantScP) return "OP-version-mismatch";
+        setProperty("OperationalFirmwareBooted", true);
+
+        // DDC: length-prefixed records, each sent as its own 0xfc8b
+        // (Linux btintel_load_ddc_config). This file has 2 records (4 + 11 bytes).
+        unsigned records = 0;
+        for (unsigned o = 0; o < sizeof(btDDC);) {
+            unsigned n = unsigned(btDDC[o]) + 1;
+            if (n > sizeof(btDDC) - o) return "invalid-DDC-file";
+            if (!h.command(0xfc8b, btDDC + o, n)) { num("DDCRecordsApplied", records); return "DDC-command-failed"; }
+            o += n; ++records;
+        }
+        num("DDCRecordsApplied", records);
+
+        if (!h.command(0x1009, nullptr, 0)) return "Read-BD-ADDR-failed";
+        setProperty("ReadBDAddressEvent", h.reply, h.replyLength);
+        if (h.replyLength >= 12) {
+            char addr[24]; const uint8_t *a = h.reply + 6;
+            snprintf(addr, sizeof(addr), "%02x:%02x:%02x:%02x:%02x:%02x", a[5], a[4], a[3], a[2], a[1], a[0]);
+            setProperty("BDAddress", addr); DLOG("BD_ADDR %s", addr);
+        }
+        if (!h.command(0x1001, nullptr, 0)) return "Read-Local-Version-failed";
+        setProperty("ReadLocalVersionEvent", h.reply, h.replyLength);
+        return "PASS-operational-firmware-and-HCI-queries";
+    };
+
+    const char *result = transaction();
+    phase("FirmwarePhase", result);
+    if (hci) {
+        num("HCICommandCount", hci->commands); num("HCIEventCount", hci->events);
+        num("HCILastOpcode", hci->lastOpcode); num("HCILastStatus", hci->lastStatus);
+        num("HCITotalWaitMS", hci->slept);
+        if (hci->error) setProperty("HCIError", hci->error);
+        if (hci->lastVendorLength) setProperty("LastVendorEvent", hci->lastVendor, hci->lastVendorLength);
+    }
+    if (io) num("RXPackets", io->packets);
+    if (mapper) mapper->release();
+
+    // Always shut down after the diagnostic: nothing consumes events here.
+    if (mapping && mapping->getVirtualAddress() && mapping->getLength() >= 0x3000) {
+        BTMMIO mmio{mapping};
+        num("FinalBootStage", mmio.read(0x108));
+        num("FinalImageResponse", mmio.read(0x12c));
+        num("FinalFunctionControl", mmio.read(0x24));
+        if (irq) {
+            BTGP0 history[8]; unsigned n = irq->copyHistory(history);
+            setProperty("GP0History", history, n * sizeof(BTGP0));
+            num("GP0Count", irq->snapshot().generation);
+            num("IRQEvents", irq->eventCount()); num("IRQCauses", irq->causes());
+            irq->mask();
+        }
+        if (touched) {
+            mmio.write(0x2804, 0xffffffffU); mmio.write(0x280c, 0xffffffffU);
+            quiescent = BTROM::reset(mmio);
+            device->setBusMasterEnable(false); IOSleep(20);
+            quiescent = quiescent && !(device->configRead16(kIOPCIConfigCommand) & 4);
+            if (quiescent) {
+                mmio.write(0x118, 0); mmio.write(0x11c, 0);
+                quiescent = mmio.read(0x118) == 0 && mmio.read(0x11c) == 0 && mmio.read(0x108) == 0;
+            }
+        } else quiescent = true;
+    } else quiescent = !touched;
+    if (irq) { irq->close(); irq->release(); }
+    device->setBusMasterEnable(false);
+    if (hci) delete hci;
+    if (io) delete io;
+    if (mapping) mapping->release();
+    // If the reset cannot be proven, keep DMA memory alive until reboot.
+    if (quiescent) delete buffers;
+    setProperty("DMABuffersRetained", !quiescent);
+    setProperty("ShutdownVerified", quiescent);
+    setProperty("ROMStartAttempted", started);
+    device->setMemoryEnable(false);
+    num("PCICommandAfter", device->configRead16(kIOPCIConfigCommand));
+    device->close(this);
+    phase("DiagPhase", quiescent ? "done" : "done-shutdown-not-verified");
+}

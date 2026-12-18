@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // be211ctl: talks to BE211BluetoothDiag in live mode (boot-arg be211bt_stage=4).
+// In port mode (be211bt_stage=5) only status and stop make sense.
 //
 //   sudo ./be211ctl status   show the driver state
 //   sudo ./be211ctl test     HCI round trips, HCI Reset, inquiry, LE scan, then stop
@@ -30,6 +31,7 @@ static const char *stateName(uint64_t s) {
     case 1: return "live";
     case 2: return "stopped";
     case 3: return "not live (boot without be211bt_stage=4, or firmware boot failed: check ioreg FirmwarePhase)";
+    case 4: return "port mode: /dev/cu.BLTH belongs to bluetoothd (be211bt_stage=5); \"sudo ./be211ctl stop\" resets the controller";
     }
     return "unknown";
 }

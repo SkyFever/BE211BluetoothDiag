@@ -9,8 +9,15 @@
 // Every step is published as an ioreg property and logged with IOLog.
 //
 // What it never does: no Apple Bluetooth classes, no bluetoothd injection,
-// no user client, no PLDR/_PRR (that would also reset the Wi-Fi side),
-// nothing to the Wi-Fi function 8086:E440.
+// no PLDR/_PRR (that would also reset the Wi-Fi side), nothing to the Wi-Fi
+// function 8086:E440.
+//
+// DIAG-5 (be211bt_stage=4): after stage 3 passes, the controller is left
+// running ("live") and an administrator-only user client lets the be211ctl
+// tool send raw HCI frames and read what comes back (HCI Reset, version
+// queries, inquiry, LE scan). The controller is reset and released again when
+// be211ctl exits, after be211bt_live seconds with no client (default 600), or
+// before system sleep, restart or power off.
 //
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
@@ -28,6 +35,9 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapper.h>
 #include <kern/task.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include "layout.hpp"
 #include "irq.hpp"
 #include "rom.hpp"
@@ -91,8 +101,31 @@ struct BTMMIO {
     void barrier() { OSSynchronizeIO(); }
 };
 
+// Received packets waiting for be211ctl (live mode only). Each slot holds
+// one H4 frame: packet type byte, then the HCI packet.
+struct BTRxRing {
+    static constexpr unsigned Slots = 256, SlotSize = 1040;
+    uint8_t data[Slots][SlotSize]; uint16_t length[Slots];
+    unsigned head = 0, count = 0, dropped = 0, oversize = 0;
+    void push(unsigned type, const volatile uint8_t *p, unsigned n) {
+        if (n + 1 > SlotSize) { ++oversize; return; }
+        if (count == Slots) { ++dropped; return; }
+        unsigned i = (head + count) % Slots;
+        data[i][0] = uint8_t(type);
+        for (unsigned j = 0; j < n; j++) data[i][1 + j] = p[j];
+        length[i] = uint16_t(n + 1); ++count;
+    }
+    unsigned pop(uint8_t *out, unsigned capacity) {
+        if (!count) return 0;
+        unsigned n = length[head];
+        if (n > capacity) return 0;
+        memcpy(out, data[head], n);
+        head = (head + 1) % Slots; --count; return n;
+    }
+};
+
 struct BTDiagDevice {
-    BTMMIO mmio; BTPCIIRQ *irq; unsigned packets = 0;
+    BTMMIO mmio; BTPCIIRQ *irq; unsigned packets = 0; BTRxRing *ring = nullptr;
     uint32_t read(unsigned o) { return mmio.read(o); }
     void write(unsigned o, uint32_t v) { mmio.write(o, v); }
     void sleep(unsigned n) { mmio.sleep(n); }
@@ -100,7 +133,7 @@ struct BTDiagDevice {
     BTGP0 armBoot(unsigned b, uint8_t *m, uint64_t r) { return irq->armBoot(b, m, r); }
     void cancelBoot() { irq->cancelBoot(); }
     BTGP0 gp0Snapshot() { return irq->snapshot(); }
-    void packet(unsigned, const volatile uint8_t *, unsigned) { ++packets; }
+    void packet(unsigned type, const volatile uint8_t *p, unsigned n) { ++packets; if (ring) ring->push(type, p, n); }
 };
 
 // One physically contiguous, 128-byte aligned DMA block.
@@ -146,11 +179,18 @@ struct BTBuffers { BTDiagDMA block[4]; BTDiagDMA dbg[16]; };
 class BE211BluetoothDiag : public IOService {
     OSDeclareDefaultStructors(BE211BluetoothDiag)
     IOPCIDevice *device = nullptr;
-    thread_call_t worker = nullptr;
+    thread_call_t worker = nullptr, liveTimer = nullptr;
     IOLock *lock = nullptr;
+    IONotifier *powerNotifier = nullptr;
     bool stopping = false, ran = false;
-    unsigned pmOffset = 0;
+    unsigned pmOffset = 0, liveSeconds = 600;
     OSArray *diagLog = nullptr;
+    // Controller state. Kept in the object so live mode can outlive diagnose().
+    BTBuffers *buffers = nullptr; IOMemoryMap *mapping = nullptr; BTPCIIRQ *irq = nullptr;
+    BTDiagDevice *io = nullptr; BTHCI<BTDiagDevice> *hci = nullptr; BTRxRing *ring = nullptr;
+    bool touched = false, started = false, deviceOpen = false;
+    enum LiveState : unsigned { LivePending = 0, LiveOn = 1, LiveStopped = 2, LiveNotStarted = 3 };
+    unsigned liveState = LivePending;
     void appendLog(const char *line) {
         if (!diagLog) return;
         if (diagLog->getCount() >= 64) diagLog->removeObject(0);
@@ -164,10 +204,23 @@ class BE211BluetoothDiag : public IOService {
     void phase(const char *key, const char *value) { setProperty(key, value); DLOG("%s = %s", key, value); }
     void num(const char *key, uint64_t v, unsigned bits = 32) { setProperty(key, (unsigned long long)v, bits); }
     void cleanup();
+    void report(const char *result);
+    void shutdownController();
+    void enterLive();
+    void leaveLive(const char *why);   // lock held
+    void liveTimerFired();
+    static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    using IOService::newUserClient;
+    IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **handler) override;
+    // be211ctl interface; each takes the lock.
+    void liveStatus(uint64_t *out);
+    IOReturn liveSend(const uint8_t *frame, unsigned length);
+    IOReturn liveReceive(uint8_t *out, unsigned capacity, unsigned &length);
+    IOReturn liveStop(const char *why);
 };
 OSDefineMetaClassAndStructors(BE211BluetoothDiag, IOService)
 
@@ -175,7 +228,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-4c (fw boot only, no bluetoothd, waits for ROM alive, staged 0-3, uptime stamps)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-5 (staged 0-3, stage 4 = live HCI for be211ctl, no bluetoothd, uptime stamps)");
     diagLog = OSArray::withCapacity(64);
     num("StartUptimeMs", uptimeMs(), 64);
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
@@ -209,10 +262,18 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     PE_parse_boot_argn("be211bt_off", &off, sizeof(off));
     PE_parse_boot_argn("be211bt_delay", &delay, sizeof(delay));
     if (delay > 120) delay = 120;
+    PE_parse_boot_argn("be211bt_live", &liveSeconds, sizeof(liveSeconds));
+    if (liveSeconds < 30) liveSeconds = 30;
+    if (liveSeconds > 3600) liveSeconds = 3600;
     if (lock && !off) {
         worker = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
             static_cast<BE211BluetoothDiag *>(a)->run();
         }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        liveTimer = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
+            static_cast<BE211BluetoothDiag *>(a)->liveTimerFired();
+        }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        // Live mode must never run across sleep, restart or power off.
+        powerNotifier = registerPrioritySleepWakeInterest(&BE211BluetoothDiag::powerMessage, this);
     }
     if (off) phase("DiagPhase", "disabled-by-be211bt_off");
     else if (!worker) phase("DiagPhase", "worker-setup-failed");
@@ -235,8 +296,10 @@ void BE211BluetoothDiag::run() {
 }
 
 void BE211BluetoothDiag::cleanup() {
-    if (lock) { IOLockLock(lock); stopping = true; IOLockUnlock(lock); }
+    if (lock) { IOLockLock(lock); stopping = true; leaveLive("driver-stopping"); IOLockUnlock(lock); }
+    if (powerNotifier) { powerNotifier->remove(); powerNotifier = nullptr; }
     if (worker) { thread_call_cancel_wait(worker); thread_call_free(worker); worker = nullptr; }
+    if (liveTimer) { thread_call_cancel_wait(liveTimer); thread_call_free(liveTimer); liveTimer = nullptr; }
     if (device) { device->release(); device = nullptr; }
 }
 void BE211BluetoothDiag::stop(IOService *provider) { cleanup(); IOService::stop(provider); }
@@ -249,7 +312,8 @@ void BE211BluetoothDiag::free() {
 
 void BE211BluetoothDiag::diagnose() {
     phase("DiagPhase", "starting");
-    if (device->isOpen() || !device->open(this)) { phase("DiagPhase", "pci-function-owned-by-another-driver"); return; }
+    if (device->isOpen() || !device->open(this)) { liveState = LiveNotStarted; phase("DiagPhase", "pci-function-owned-by-another-driver"); return; }
+    deviceOpen = true;
 
     // DSBR: boot-arg override > live NVRAM variable > value measured on this laptop.
     uint32_t dsbr = kDefaultDSBR; const char *dsbrSource = "built-in-default-0xb1";
@@ -279,11 +343,12 @@ void BE211BluetoothDiag::diagnose() {
     // start, nothing written to the controller (for checking Wi-Fi side effects).
     // 1 (default) = ROM alive + ROM version only, no firmware upload.
     // 2 = also IML upload/boot/version + DSBR. 3 = everything.
+    // 4 = everything, then stay live for be211ctl (DIAG-5).
     // Note: the FUNC_CTRL reset that stage 1+ does is what Linux calls the
     // "shared hardware reset"; Linux does it while iwlwifi runs, but itlwm's
     // ScP support is new, so stage 0 vs 1 tells whether it disturbs Wi-Fi.
     unsigned stage = 1; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
-    if (stage > 3) stage = 3;
+    if (stage > 4) stage = 4;
     num("StageLimit", stage);
     unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
     setProperty("DebugOutputMode", dbgWifi ? "wifi-dbgc (mode 6, no host buffer)" : "host-dram (mode 1, 16x256 KB)");
@@ -294,14 +359,12 @@ void BE211BluetoothDiag::diagnose() {
         num("PCIPowerStateBefore", pmcsr & 3);
         if (pmcsr & 3) { device->configWrite16(pmOffset + 4, pmcsr & ~3U); IOSleep(20); }
         num("PCIPowerStateAfter", device->configRead16(pmOffset + 4) & 3);
-        if (device->configRead16(pmOffset + 4) & 3) { phase("DiagPhase", "could-not-enter-D0"); device->close(this); return; }
+        if (device->configRead16(pmOffset + 4) & 3) { liveState = LiveNotStarted; phase("DiagPhase", "could-not-enter-D0"); device->close(this); deviceOpen = false; return; }
     }
 
-    auto buffers = new BTBuffers;
+    buffers = new BTBuffers;
     auto mapper = IOMapper::copyMapperForDevice(device);
     setProperty("DeviceDMAHasMapper", mapper != nullptr);
-    IOMemoryMap *mapping = nullptr; BTPCIIRQ *irq = nullptr; BTDiagDevice *io = nullptr; BTHCI<BTDiagDevice> *hci = nullptr;
-    bool touched = false, started = false, quiescent = false;
     const unsigned sizes[] = { 4096, 131072, 262144, 4096 };
 
     auto transaction = [&]() -> const char * {
@@ -506,7 +569,16 @@ void BE211BluetoothDiag::diagnose() {
     };
 
     const char *result = transaction();
-    // Queue state at the end: index arrays the device writes (cr_*) and the host
+    if (mapper) mapper->release();
+    report(result);
+    if (stage >= 4 && !strcmp(result, "PASS-operational-firmware-and-HCI-queries")) { enterLive(); return; }
+    liveState = LiveNotStarted;
+    shutdownController();
+}
+
+// Publishes the queue snapshot and counters. Lock held.
+void BE211BluetoothDiag::report(const char *result) {
+    // Queue state: index arrays the device writes (cr_*) and the host
     // writes (tr_*), host cursors, and the cause/status registers.
     if (hci && mapping && mapping->getVirtualAddress() && mapping->getLength() >= 0x3000) {
         BTMMIO mmio{mapping};
@@ -523,7 +595,7 @@ void BE211BluetoothDiag::diagnose() {
         DLOG("regs: fh 0x%08x hw 0x%08x mbox 0x%08x ipc 0x%08x img 0x%08x stage 0x%08x",
              q[11], q[12], q[13], q[14], q[15], mmio.read(0x108));
     }
-    phase("FirmwarePhase", result);
+    if (result) phase("FirmwarePhase", result);
     if (hci) {
         num("HCICommandCount", hci->commands); num("HCIEventCount", hci->events);
         num("HCILastOpcode", hci->lastOpcode); num("HCILastStatus", hci->lastStatus);
@@ -532,9 +604,13 @@ void BE211BluetoothDiag::diagnose() {
         if (hci->lastVendorLength) setProperty("LastVendorEvent", hci->lastVendor, hci->lastVendorLength);
     }
     if (io) num("RXPackets", io->packets);
-    if (mapper) mapper->release();
+    if (ring) { num("LiveRXDropped", ring->dropped); num("LiveRXOversize", ring->oversize); }
+}
 
-    // Always shut down after the diagnostic: nothing consumes events here.
+// Resets the controller and releases everything. Lock held.
+void BE211BluetoothDiag::shutdownController() {
+    if (!deviceOpen) return;
+    bool quiescent = false;
     if (mapping && mapping->getVirtualAddress() && mapping->getLength() >= 0x3000) {
         BTMMIO mmio{mapping};
         num("FinalBootStage", mmio.read(0x108));
@@ -559,18 +635,190 @@ void BE211BluetoothDiag::diagnose() {
             }
         } else quiescent = true;
     } else quiescent = !touched;
-    if (irq) { irq->close(); irq->release(); }
+    if (irq) { irq->close(); irq->release(); irq = nullptr; }
     device->setBusMasterEnable(false);
-    if (hci) delete hci;
-    if (io) delete io;
-    if (mapping) mapping->release();
+    if (hci) { delete hci; hci = nullptr; }
+    if (io) { delete io; io = nullptr; }
+    if (ring) { IOFree(ring, sizeof(BTRxRing)); ring = nullptr; }
+    if (mapping) { mapping->release(); mapping = nullptr; }
     // If the reset cannot be proven, keep DMA memory alive until reboot.
-    if (quiescent) delete buffers;
+    if (quiescent && buffers) delete buffers;
+    buffers = nullptr;
     setProperty("DMABuffersRetained", !quiescent);
     setProperty("ShutdownVerified", quiescent);
     setProperty("ROMStartAttempted", started);
     device->setMemoryEnable(false);
     num("PCICommandAfter", device->configRead16(kIOPCIConfigCommand));
-    device->close(this);
+    device->close(this); deviceOpen = false;
     phase("DiagPhase", quiescent ? "done" : "done-shutdown-not-verified");
+}
+
+// Lock held. The controller is up in operational firmware; keep it running.
+void BE211BluetoothDiag::enterLive() {
+    ring = static_cast<BTRxRing *>(IOMalloc(sizeof(BTRxRing)));
+    if (!ring || !io || !hci) { liveState = LiveNotStarted; phase("DiagPhase", "live-setup-failed"); shutdownController(); return; }
+    bzero(ring, sizeof(BTRxRing));
+    io->ring = ring;
+    liveState = LiveOn;
+    setProperty("LiveMode", true);
+    num("LiveIdleLimitSeconds", liveSeconds);
+    phase("DiagPhase", "live (sudo ./be211ctl test)");
+    if (liveTimer) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(liveSeconds, kSecondScale, &deadline);
+        thread_call_enter_delayed(liveTimer, deadline);
+    }
+}
+
+// Lock held.
+void BE211BluetoothDiag::leaveLive(const char *why) {
+    if (liveState != LiveOn) return;
+    liveState = LiveStopped;
+    if (io) io->ring = nullptr;
+    setProperty("LiveMode", false);
+    setProperty("LiveStopReason", why);
+    DLOG("live mode ends: %s", why);
+    report(nullptr);
+    shutdownController();
+}
+
+void BE211BluetoothDiag::liveTimerFired() {
+    if (!lock) return;
+    IOLockLock(lock);
+    if (liveState == LiveOn) {
+        if (!isOpen()) leaveLive("no-client-within-be211bt_live-seconds");
+        else if (liveTimer && !stopping) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(liveSeconds, kSecondScale, &deadline);
+            thread_call_enter_delayed(liveTimer, deadline);
+        }
+    }
+    IOLockUnlock(lock);
+}
+
+IOReturn BE211BluetoothDiag::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
+    auto self = static_cast<BE211BluetoothDiag *>(target);
+    if (self && self->lock && (type == kIOMessageSystemWillSleep || type == kIOMessageSystemWillPowerOff ||
+                               type == kIOMessageSystemWillRestart)) {
+        IOLockLock(self->lock);
+        self->leaveLive(type == kIOMessageSystemWillSleep ? "system-sleep" : "system-restart-or-power-off");
+        IOLockUnlock(self->lock);
+    }
+    return kIOReturnSuccess;
+}
+
+void BE211BluetoothDiag::liveStatus(uint64_t *out) {
+    IOLockLock(lock);
+    out[0] = 1;                       // API version
+    out[1] = liveState;
+    out[2] = ring ? ring->count : 0;
+    out[3] = ring ? ring->dropped + ring->oversize : 0;
+    out[4] = hci ? hci->commands : 0;
+    out[5] = hci ? hci->events : 0;
+    out[6] = (hci && hci->error) ? 1 : 0;
+    IOLockUnlock(lock);
+}
+
+IOReturn BE211BluetoothDiag::liveSend(const uint8_t *frame, unsigned length) {
+    if (!BTWire::outgoing(frame, length)) return kIOReturnBadArgument;
+    IOLockLock(lock);
+    IOReturn r = kIOReturnSuccess;
+    if (liveState != LiveOn || !hci) r = kIOReturnNotReady;
+    else if (!hci->consume()) r = kIOReturnIOError;
+    else if (!hci->txDone || hci->standardResetPending) r = kIOReturnBusy;
+    else if (!hci->raw(frame, length)) r = hci->error ? kIOReturnIOError : kIOReturnBusy;
+    if (r == kIOReturnIOError && hci && hci->error) { setProperty("HCIError", hci->error); DLOG("live HCI error %s", hci->error); }
+    IOLockUnlock(lock);
+    return r;
+}
+
+IOReturn BE211BluetoothDiag::liveReceive(uint8_t *out, unsigned capacity, unsigned &length) {
+    length = 0;
+    IOLockLock(lock);
+    IOReturn r = kIOReturnSuccess;
+    if (liveState == LiveOn && hci && !hci->consume()) {
+        r = kIOReturnIOError;
+        if (hci->error) { setProperty("HCIError", hci->error); DLOG("live HCI error %s", hci->error); }
+    }
+    if (ring) length = ring->pop(out, capacity);
+    else if (liveState != LiveOn) r = kIOReturnNotReady;
+    IOLockUnlock(lock);
+    return length ? kIOReturnSuccess : r;
+}
+
+IOReturn BE211BluetoothDiag::liveStop(const char *why) {
+    IOLockLock(lock);
+    leaveLive(why);
+    IOLockUnlock(lock);
+    return kIOReturnSuccess;
+}
+
+// be211ctl's connection: administrator only, one client at a time.
+//   0 status  -> 7 scalars (API 1, state, queued, dropped, commands, events, error)
+//   1 send    <- one H4 frame (command, ACL, SCO or ISO), kIOReturnBusy if the
+//                previous frame is not done yet
+//   2 receive -> one H4 frame, or 0 bytes if nothing is waiting
+//   3 stop    -> reset the controller and leave live mode
+class BE211BluetoothDiagClient : public IOUserClient {
+    OSDeclareDefaultStructors(BE211BluetoothDiagClient)
+    BE211BluetoothDiag *owner = nullptr;
+    bool used = false;   // sent or received a frame: closing then ends live mode
+public:
+    bool start(IOService *provider) override {
+        auto p = OSDynamicCast(BE211BluetoothDiag, provider);
+        if (!p || !IOUserClient::start(provider) || !p->open(this)) return false;
+        owner = p; owner->retain();
+        setProperty("IOUserClientDefaultLocking", true);
+        return true;
+    }
+    IOReturn clientClose() override {
+        if (owner) { if (used) owner->liveStop("be211ctl-closed"); if (owner->isOpen(this)) owner->close(this); }
+        terminate();
+        return kIOReturnSuccess;
+    }
+    void free() override {
+        if (owner) { if (owner->isOpen(this)) owner->close(this); owner->release(); owner = nullptr; }
+        IOUserClient::free();
+    }
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) override {
+        if (!owner || !a) return kIOReturnNotReady;
+        if (a->structureInputDescriptor || a->structureOutputDescriptor || a->asyncWakePort) return kIOReturnBadArgument;
+        switch (selector) {
+        case 0:
+            if (a->scalarInputCount || a->structureInputSize || a->scalarOutputCount < 7 || !a->scalarOutput) return kIOReturnBadArgument;
+            a->scalarOutputCount = 7; owner->liveStatus(a->scalarOutput); return kIOReturnSuccess;
+        case 1:
+            if (a->scalarInputCount || a->scalarOutputCount || !a->structureInput || a->structureInputSize < 2 ||
+                a->structureInputSize > BTWire::MaxFrame) return kIOReturnBadArgument;
+            used = true;
+            return owner->liveSend(static_cast<const uint8_t *>(a->structureInput), a->structureInputSize);
+        case 2: {
+            if (a->scalarInputCount || a->scalarOutputCount || a->structureInputSize || !a->structureOutput ||
+                a->structureOutputSize < BTRxRing::SlotSize) return kIOReturnBadArgument;
+            unsigned n = 0; used = true;
+            IOReturn r = owner->liveReceive(static_cast<uint8_t *>(a->structureOutput), a->structureOutputSize, n);
+            a->structureOutputSize = n; return r;
+        }
+        case 3:
+            if (a->scalarInputCount || a->scalarOutputCount || a->structureInputSize) return kIOReturnBadArgument;
+            return owner->liveStop("be211ctl-stop");
+        }
+        return kIOReturnUnsupported;
+    }
+};
+OSDefineMetaClassAndStructors(BE211BluetoothDiagClient, IOUserClient)
+
+IOReturn BE211BluetoothDiag::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **handler) {
+    if (!handler || type) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    auto client = new BE211BluetoothDiagClient;
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(task, security, type) || !client->attach(this) || !client->start(this)) {
+        if (client->getProvider()) client->detach(this);
+        client->release();
+        return kIOReturnBusy;
+    }
+    *handler = client;
+    return kIOReturnSuccess;
 }

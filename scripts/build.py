@@ -76,3 +76,10 @@ shutil.copy(root / 'deps/BE201Bluetooth/LICENSE', res / 'LICENSE.GPL-2.0')
 (res / 'firmware-manifest.json').write_text(json.dumps(
     {'linux-firmware': 'af1629cc577b2c04e16fffe5b930ae9a6a0b0a83', 'files': manifest}, indent=2))
 print('built', bundle)
+
+# be211ctl: the user-space test tool for live mode (boot-arg be211bt_stage=4).
+tool = root / 'build/Release/be211ctl'
+subprocess.run(['xcrun', 'clang++', '-target', 'x86_64-apple-macos13.0', '-std=c++17', '-O2', '-Wall',
+                str(root / 'src/be211ctl.cpp'), '-framework', 'IOKit', '-framework', 'CoreFoundation',
+                '-o', str(tool)], check=True)
+print('built', tool)

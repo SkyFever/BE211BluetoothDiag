@@ -22,6 +22,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
@@ -37,9 +38,18 @@
 
 // IOLog output did not show up in dmesg or log show on the test machine, so
 // every line also goes into the "DiagLog" ioreg property (last 64 lines).
-#define DLOG(fmt, ...) do { char _line[192]; \
-    snprintf(_line, sizeof(_line), "BE211BTDiag: " fmt, ##__VA_ARGS__); \
+// Each line starts with the uptime in seconds, to line up with airportd's
+// @[uptime] stamps in "log show".
+#define DLOG(fmt, ...) do { char _line[192]; uint64_t _ms = uptimeMs(); \
+    snprintf(_line, sizeof(_line), "BE211BTDiag: [%llu.%03llu] " fmt, _ms / 1000, _ms % 1000, ##__VA_ARGS__); \
     IOLog("%s\n", _line); appendLog(_line); } while (0)
+
+static uint64_t uptimeMs() {
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ULL;
+}
 
 namespace {
 constexpr uint32_t kPCIID = 0xe4768086U;        // 8086:E476 Scorpius PTL-H404
@@ -165,8 +175,9 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-4 (fw boot only, no bluetoothd, waits for ROM alive, staged)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-4c (fw boot only, no bluetoothd, waits for ROM alive, staged 0-3, uptime stamps)");
     diagLog = OSArray::withCapacity(64);
+    num("StartUptimeMs", uptimeMs(), 64);
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
 
     uint8_t bytes[256] = {};
@@ -264,10 +275,14 @@ void BE211BluetoothDiag::diagnose() {
     unsigned force = 0; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
     // be211bt_dbgwifi=1: current Linux default for this chip. Firmware traces go
     // to the Wi-Fi debug block, and no host debug buffer is given (mode 6, addr 0).
-    // be211bt_stage: how far to go. 1 (default) = ROM alive + ROM version only,
-    // no firmware upload. 2 = also IML upload/boot/version + DSBR. 3 = everything.
+    // be211bt_stage: how far to go. 0 = read registers only: no reset, no ROM
+    // start, nothing written to the controller (for checking Wi-Fi side effects).
+    // 1 (default) = ROM alive + ROM version only, no firmware upload.
+    // 2 = also IML upload/boot/version + DSBR. 3 = everything.
+    // Note: the FUNC_CTRL reset that stage 1+ does is what Linux calls the
+    // "shared hardware reset"; Linux does it while iwlwifi runs, but itlwm's
+    // ScP support is new, so stage 0 vs 1 tells whether it disturbs Wi-Fi.
     unsigned stage = 1; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
-    if (stage < 1) stage = 1;
     if (stage > 3) stage = 3;
     num("StageLimit", stage);
     unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
@@ -325,7 +340,10 @@ void BE211BluetoothDiag::diagnose() {
                                 "MMIO_SLEEP_CONTROL", "MMIO_CI_ADDR_LO", "MMIO_CI_ADDR_HI", "MMIO_IMG_RESPONSE", "MMIO_MBOX_STATUS" };
         for (unsigned i = 0; i < 11; i++) num(names[i], mmio.read(regs[i]));
         if (mmio.read(0x024) == 0xffffffffU) return "registers-read-ffffffff";
+        if (stage == 0) return "PASS-stage-0-read-only (no reset, no ROM start, nothing written)";
 
+        // First point where the controller may be written (idle recovery can reset it).
+        num("FirstWriteUptimeMs", uptimeMs(), 64);
         auto idle = BE201Native::prepareIdle(mmio, touched);
         if (idle == BE201Native::IdleResult::UnknownState) {
             if (!force) return "controller-not-idle-at-start (boot-arg be211bt_force=1 resets it anyway)";
@@ -341,6 +359,7 @@ void BE211BluetoothDiag::diagnose() {
         phase("DiagPhase", "initial-reset");
         device->setBusMasterEnable(true);
         if ((device->configRead16(kIOPCIConfigCommand) & 6) != 6) return "pci-enable-failed";
+        num("InitialResetUptimeMs", uptimeMs(), 64);
         if (!BTROM::reset(mmio)) return "initial-reset-failed";
         irq = new BTPCIIRQ;
         if (!irq) return "irq-allocation-failed";
@@ -530,6 +549,7 @@ void BE211BluetoothDiag::diagnose() {
         }
         if (touched) {
             mmio.write(0x2804, 0xffffffffU); mmio.write(0x280c, 0xffffffffU);
+            num("ShutdownResetUptimeMs", uptimeMs(), 64);
             quiescent = BTROM::reset(mmio);
             device->setBusMasterEnable(false); IOSleep(20);
             quiescent = quiescent && !(device->configRead16(kIOPCIConfigCommand) & 4);

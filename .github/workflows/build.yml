@@ -44,6 +44,7 @@ jobs:
           set -euo pipefail
           k=build/Release/BE211BluetoothDiag.kext
           file "$k/Contents/MacOS/BE211BluetoothDiag"
+          file build/Release/be211ctl
           plutil -lint "$k/Contents/Info.plist"
           nm -um "$k/Contents/MacOS/BE211BluetoothDiag" > build/Release/undefined-symbols.txt; wc -l build/Release/undefined-symbols.txt
           echo "${GITHUB_SHA}" > build/Release/source-commit.txt
@@ -53,5 +54,6 @@ jobs:
           name: BE211BluetoothDiag-${{ github.sha }}
           path: |
             build/Release/BE211BluetoothDiag.kext
+            build/Release/be211ctl
             build/Release/source-commit.txt
           retention-days: 14

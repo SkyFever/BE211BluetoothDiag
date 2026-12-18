@@ -34,6 +34,12 @@
 // own parsers read (first run asserted in _BCM_ReadFWInfoParser on 0xfcfe,
 // which had come back with a status byte only). See answerVendor().
 //
+// DIAG-6c: the Read Local Version answer (0x1001) is logged field by field and,
+// with be211bt_lv=1, rewritten before bluetoothd sees it (manufacturer,
+// versions, subversion; see the be211bt_lv* fields). The chipset check
+// itself runs in Apple's BlueTool helper, which bluetoothd starts for the
+// UART "boot" script.
+//
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
 // workflow. Only ScP-specific checks and the standalone flow live here.
@@ -224,6 +230,12 @@ class BE211BluetoothDiag : public IOService {
     BE211BluetoothPort *port = nullptr;
     unsigned vendorReply = 0;          // be211bt_vsc: 0 = answer success, 1 = answer "unknown command"
     unsigned vendorChip = 0;           // be211bt_chip: chip id byte in the 0xfc79 answer (0-255)
+    // be211bt_lv=1: rewrite the controller's Read Local Version (0x1001) answer
+    // on its way to bluetoothd. Each field keeps the controller's value unless
+    // its boot-arg is given (0xffffffff = keep). Manufacturer defaults to 0x000f
+    // (Broadcom) when the rewrite is on.
+    unsigned lvRewrite = 0, lvMfr = 0x000f, lvHciVer = 0xffffffff, lvHciRev = 0xffffffff,
+             lvLmpVer = 0xffffffff, lvSubver = 0xffffffff;
     OSArray *portLog = nullptr;
     void appendPortLog(const char *line, bool replaceLast) {
         IOLog("BE211BTPort: %s\n", line);
@@ -273,7 +285,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-6b (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-6c (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths, optional Read Local Version rewrite)");
     diagLog = OSArray::withCapacity(64);
     portLog = OSArray::withCapacity(128);
     num("StartUptimeMs", uptimeMs(), 64);
@@ -315,6 +327,12 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     if (vendorReply > 1) vendorReply = 1;
     PE_parse_boot_argn("be211bt_chip", &vendorChip, sizeof(vendorChip));
     if (vendorChip > 255) vendorChip = 0;
+    PE_parse_boot_argn("be211bt_lv", &lvRewrite, sizeof(lvRewrite));
+    PE_parse_boot_argn("be211bt_mfr", &lvMfr, sizeof(lvMfr));
+    PE_parse_boot_argn("be211bt_hciver", &lvHciVer, sizeof(lvHciVer));
+    PE_parse_boot_argn("be211bt_hcirev", &lvHciRev, sizeof(lvHciRev));
+    PE_parse_boot_argn("be211bt_lmpver", &lvLmpVer, sizeof(lvLmpVer));
+    PE_parse_boot_argn("be211bt_subver", &lvSubver, sizeof(lvSubver));
     if (lock && !off) {
         worker = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
             static_cast<BE211BluetoothDiag *>(a)->run();
@@ -1249,12 +1267,35 @@ void BE211BluetoothPort::deliver(unsigned type, const volatile uint8_t *p, unsig
         else if (code == 0xff && n >= 3)
             log(false, "  <- vendor event, sub 0x%02x, %u B", unsigned(p[2]), n);
     }
+    // Read Local Version answer: event 0x0e, len 12, ncmd, op 0x1001, status,
+    // hci ver, hci rev (2), lmp ver, manufacturer (2), lmp subversion (2).
+    // The values are logged (version numbers only, no address), and rewritten
+    // when be211bt_lv=1.
+    uint8_t lv[14];
+    bool useLocal = false;
+    if (type == 4 && n == 14 && p[0] == 0x0e && p[3] == 0x01 && p[4] == 0x10 && p[5] == 0) {
+        for (unsigned i = 0; i < 14; i++) lv[i] = p[i];
+        auto o = owner;
+        log(false, "     version: hci 0x%02x rev 0x%04x lmp 0x%02x mfr 0x%04x subver 0x%04x",
+            lv[6], unsigned(lv[7] | (lv[8] << 8)), lv[9], unsigned(lv[10] | (lv[11] << 8)), unsigned(lv[12] | (lv[13] << 8)));
+        if (o->lvRewrite) {
+            if (o->lvHciVer <= 0xff) lv[6] = uint8_t(o->lvHciVer);
+            if (o->lvHciRev <= 0xffff) { lv[7] = uint8_t(o->lvHciRev); lv[8] = uint8_t(o->lvHciRev >> 8); }
+            if (o->lvLmpVer <= 0xff) lv[9] = uint8_t(o->lvLmpVer);
+            if (o->lvMfr <= 0xffff) { lv[10] = uint8_t(o->lvMfr); lv[11] = uint8_t(o->lvMfr >> 8); }
+            if (o->lvSubver <= 0xffff) { lv[12] = uint8_t(o->lvSubver); lv[13] = uint8_t(o->lvSubver >> 8); }
+            log(false, "     sent as: hci 0x%02x rev 0x%04x lmp 0x%02x mfr 0x%04x subver 0x%04x",
+                lv[6], unsigned(lv[7] | (lv[8] << 8)), lv[9], unsigned(lv[10] | (lv[11] << 8)), unsigned(lv[12] | (lv[13] << 8)));
+            useLocal = true;
+        }
+    }
     if (q->rx.space() < n + 1) {
         if (!q->rxDropped++) log(false, "bluetoothd is not reading: packets dropped");
         return;
     }
     uint8_t t = uint8_t(type);
-    q->rx.put(&t, 1); q->rx.putVolatile(p, n);
+    q->rx.put(&t, 1);
+    if (useLocal) q->rx.put(lv, n); else q->rx.putVolatile(p, n);
     q->rxBytes += n + 1; if (type <= 5) ++q->rxFrames[type];
     updateQueueState();
 }
@@ -1494,6 +1535,7 @@ void BE211BluetoothDiag::enterPort() {
     }
     num("PortVendorReplyMode", vendorReply);
     num("PortVendorChipID", vendorChip);
+    num("PortLocalVersionRewrite", lvRewrite ? 1 : 0);
     setProperty("PortState", "waiting for bluetoothd");
     setProperty("LiveMode", true);
     phase("DiagPhase", "port (/dev/cu.BLTH for bluetoothd)");

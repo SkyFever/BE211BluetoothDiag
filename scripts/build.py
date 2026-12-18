@@ -62,7 +62,7 @@ info = {
     'CFBundlePackageType': 'KEXT', 'CFBundleVersion': '0.1.0', 'CFBundleShortVersionString': '0.1.0',
     'OSBundleRequired': 'Root',
     'OSBundleLibraries': {
-        'com.apple.iokit.IOPCIFamily': '2.9', 'com.apple.kpi.iokit': '12.0.0', 'com.apple.kpi.libkern': '12.0.0',
+        'com.apple.iokit.IOPCIFamily': '2.9', 'com.apple.iokit.IOSerialFamily': '1.0.4', 'com.apple.kpi.iokit': '12.0.0', 'com.apple.kpi.libkern': '12.0.0',
         'com.apple.kpi.mach': '12.0.0', 'com.apple.kpi.unsupported': '12.0.0'},
     'IOKitPersonalities': {name: {
         'CFBundleIdentifier': 'com.k.BE211BluetoothDiag', 'IOClass': name,

@@ -30,6 +30,10 @@
 // close is written to the "PortLog" ioreg property, without parameters for
 // normal commands and without anything that could be a Bluetooth address.
 //
+// DIAG-6b: vendor command answers now carry the return values bluetoothd's
+// own parsers read (first run asserted in _BCM_ReadFWInfoParser on 0xfcfe,
+// which had come back with a status byte only). See answerVendor().
+//
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
 // workflow. Only ScP-specific checks and the standalone flow live here.
@@ -219,6 +223,7 @@ class BE211BluetoothDiag : public IOService {
     // Port mode (stage 5).
     BE211BluetoothPort *port = nullptr;
     unsigned vendorReply = 0;          // be211bt_vsc: 0 = answer success, 1 = answer "unknown command"
+    unsigned vendorChip = 0;           // be211bt_chip: chip id byte in the 0xfc79 answer (0-255)
     OSArray *portLog = nullptr;
     void appendPortLog(const char *line, bool replaceLast) {
         IOLog("BE211BTPort: %s\n", line);
@@ -268,7 +273,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-6 (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-6b (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths)");
     diagLog = OSArray::withCapacity(64);
     portLog = OSArray::withCapacity(128);
     num("StartUptimeMs", uptimeMs(), 64);
@@ -308,6 +313,8 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     if (liveSeconds > 3600) liveSeconds = 3600;
     PE_parse_boot_argn("be211bt_vsc", &vendorReply, sizeof(vendorReply));
     if (vendorReply > 1) vendorReply = 1;
+    PE_parse_boot_argn("be211bt_chip", &vendorChip, sizeof(vendorChip));
+    if (vendorChip > 255) vendorChip = 0;
     if (lock && !off) {
         worker = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
             static_cast<BE211BluetoothDiag *>(a)->run();
@@ -1114,21 +1121,41 @@ static void hexBytes(const uint8_t *p, unsigned n, char *out, unsigned size) {
 }
 
 // Broadcom vendor command: never sent to the Intel controller. Answered with
-// a Command Complete; a few that return data get zero-filled return values of
-// the length Linux btbcm.c expects.
+// a Command Complete whose return values have the length bluetoothd 15.8.2's
+// own parsers read after the status byte (vsc/bcm/bcm_vsc.c, DIAG-6b):
+//   0xfc79 Read Verbose Config Version Info: chip id, target id, build base
+//          (2), build number (2) = 6 bytes. chip id = boot-arg be211bt_chip.
+//   0xfcfe Read FW Info (1 parameter, the info type): info type echoed, one
+//          more byte, then for type 4 ("current UHE mode") the value 2, the
+//          only value bluetoothd accepts ("Bluetooth Controller in UHE mode"
+//          otherwise, and init stops).
+//   0xfc6e 8 bytes, 0xfc5a 4 bytes (Linux btbcm.c lengths).
+//   anything else: 4 bytes, the first one echoing the first parameter byte
+//          (most bcm_vsc.c parsers read 1 byte, the multiplexed ones a sub
+//          opcode; extra bytes are never read and do no harm).
 void BE211BluetoothPort::answerVendor(uint16_t op, const uint8_t *param, unsigned length) {
     ++q->vendorAnswered;
     count(q->commands, q->commandKinds, 64, op, true);
     uint8_t status = owner->vendorReply ? 0x01 : 0x00;
+    uint8_t ret[8] = {};
     unsigned extra = 0;
     if (!status) {
-        if (op == 0xfc79) extra = 6;          // Read Verbose Config Version Info
-        else if (op == 0xfc6e) extra = 8;     // Read Controller Features
-        else if (op == 0xfc5a) extra = 4;     // Read USB Product
+        if (op == 0xfc79) {
+            extra = 6; ret[0] = uint8_t(owner->vendorChip);
+        } else if (op == 0xfcfe) {
+            extra = 3; ret[0] = length ? param[0] : 0; ret[1] = 0x01; ret[2] = 0x02;
+        } else if (op == 0xfc6e) {
+            extra = 8;
+        } else if (op == 0xfc5a) {
+            extra = 4;
+        } else {
+            extra = 4; ret[0] = (length && op != 0xfc01) ? param[0] : 0;
+        }
     }
     uint8_t ev[1 + 2 + 4 + 8] = {};
     ev[0] = 4; ev[1] = 0x0e; ev[2] = uint8_t(4 + extra);
     ev[3] = 1; ev[4] = uint8_t(op); ev[5] = uint8_t(op >> 8); ev[6] = status;
+    for (unsigned i = 0; i < extra; i++) ev[7 + i] = ret[i];
     unsigned total = 7 + extra;
     if (q->rx.space() >= total) {
         q->rx.put(ev, total); q->rxBytes += total; ++q->rxFrames[4];
@@ -1137,14 +1164,15 @@ void BE211BluetoothPort::answerVendor(uint16_t op, const uint8_t *param, unsigne
     // and anything exactly 6 bytes long could be an address: never shown.
     if (op == q->lastVendorLogged && q->vendorRepeat) {
         ++q->vendorRepeat;
-        log(true, "vsc 0x%04x (%u B) answered here, status 0x%02x, x%u in a row", op, length, status, q->vendorRepeat);
+        log(true, "vsc 0x%04x (%u B) answered here, status 0x%02x + %u B, x%u in a row", op, length, status, extra, q->vendorRepeat);
         q->lastVendorLogged = op;
         return;
     }
-    char hex[40];
+    char hex[40], back[40];
     if (op == 0xfc01 || length == 6) snprintf(hex, sizeof(hex), "hidden");
     else hexBytes(param, length < 8 ? length : 8, hex, sizeof(hex));
-    log(false, "vsc 0x%04x (%u B: %s%s) answered here, status 0x%02x", op, length, hex, length > 8 && op != 0xfc01 ? " ..." : "", status);
+    if (extra) hexBytes(ret, extra, back, sizeof(back)); else snprintf(back, sizeof(back), "-");
+    log(false, "vsc 0x%04x (%u B: %s%s) answered here, status 0x%02x, returns %s", op, length, hex, length > 8 && op != 0xfc01 ? " ..." : "", status, back);
     q->lastVendorLogged = op; q->vendorRepeat = 1;
 }
 
@@ -1465,6 +1493,7 @@ void BE211BluetoothDiag::enterPort() {
         liveState = LiveNotStarted; phase("DiagPhase", "port-start-failed"); shutdownController(); return;
     }
     num("PortVendorReplyMode", vendorReply);
+    num("PortVendorChipID", vendorChip);
     setProperty("PortState", "waiting for bluetoothd");
     setProperty("LiveMode", true);
     phase("DiagPhase", "port (/dev/cu.BLTH for bluetoothd)");

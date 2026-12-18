@@ -19,6 +19,17 @@
 // be211ctl exits, after be211bt_live seconds with no client (default 600), or
 // before system sleep, restart or power off.
 //
+// DIAG-6 (be211bt_stage=5): after stage 3 passes, the controller is left
+// running and offered to bluetoothd as the serial port /dev/cu.BLTH, the
+// UART path bluetoothd already picks on this machine ("H4BC"). H4 bytes from
+// bluetoothd are split into frames and sent to the controller; controller
+// packets go back as H4 bytes. Broadcom vendor commands (OGF 0x3f) are never
+// sent to the Intel controller, because Intel uses the same opcodes for other
+// things (0xfc01 is Intel Reset but Broadcom Write BD_ADDR): the driver
+// answers them itself. Every command, vendor command, baud change and open or
+// close is written to the "PortLog" ioreg property, without parameters for
+// normal commands and without anything that could be a Bluetooth address.
+//
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
 // workflow. Only ScP-specific checks and the standalone flow live here.
@@ -38,6 +49,9 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/serial/IOSerialDriverSync.h>
+#include <IOKit/serial/IORS232SerialStreamSync.h>
+#include <IOKit/serial/IOSerialKeys.h>
 #include "layout.hpp"
 #include "irq.hpp"
 #include "rom.hpp"
@@ -124,8 +138,12 @@ struct BTRxRing {
     }
 };
 
+// Port mode (stage 5): every received packet also goes to the serial port.
+typedef void (*BTPacketSink)(void *context, unsigned type, const volatile uint8_t *p, unsigned n);
+
 struct BTDiagDevice {
     BTMMIO mmio; BTPCIIRQ *irq; unsigned packets = 0; BTRxRing *ring = nullptr;
+    BTPacketSink sink = nullptr; void *sinkContext = nullptr;
     uint32_t read(unsigned o) { return mmio.read(o); }
     void write(unsigned o, uint32_t v) { mmio.write(o, v); }
     void sleep(unsigned n) { mmio.sleep(n); }
@@ -133,7 +151,11 @@ struct BTDiagDevice {
     BTGP0 armBoot(unsigned b, uint8_t *m, uint64_t r) { return irq->armBoot(b, m, r); }
     void cancelBoot() { irq->cancelBoot(); }
     BTGP0 gp0Snapshot() { return irq->snapshot(); }
-    void packet(unsigned type, const volatile uint8_t *p, unsigned n) { ++packets; if (ring) ring->push(type, p, n); }
+    void packet(unsigned type, const volatile uint8_t *p, unsigned n) {
+        ++packets;
+        if (ring) ring->push(type, p, n);
+        if (sink) sink(sinkContext, type, p, n);
+    }
 };
 
 // One physically contiguous, 128-byte aligned DMA block.
@@ -176,10 +198,13 @@ struct BTDiagDMA {
 // in the fragment table, so no 4 MB contiguous allocation is needed.
 struct BTBuffers { BTDiagDMA block[4]; BTDiagDMA dbg[16]; };
 
+class BE211BluetoothPort;
+
 class BE211BluetoothDiag : public IOService {
     OSDeclareDefaultStructors(BE211BluetoothDiag)
+    friend class BE211BluetoothPort;
     IOPCIDevice *device = nullptr;
-    thread_call_t worker = nullptr, liveTimer = nullptr;
+    thread_call_t worker = nullptr, liveTimer = nullptr, portTeardown = nullptr;
     IOLock *lock = nullptr;
     IONotifier *powerNotifier = nullptr;
     bool stopping = false, ran = false;
@@ -189,8 +214,23 @@ class BE211BluetoothDiag : public IOService {
     BTBuffers *buffers = nullptr; IOMemoryMap *mapping = nullptr; BTPCIIRQ *irq = nullptr;
     BTDiagDevice *io = nullptr; BTHCI<BTDiagDevice> *hci = nullptr; BTRxRing *ring = nullptr;
     bool touched = false, started = false, deviceOpen = false;
-    enum LiveState : unsigned { LivePending = 0, LiveOn = 1, LiveStopped = 2, LiveNotStarted = 3 };
+    enum LiveState : unsigned { LivePending = 0, LiveOn = 1, LiveStopped = 2, LiveNotStarted = 3, LivePort = 4 };
     unsigned liveState = LivePending;
+    // Port mode (stage 5).
+    BE211BluetoothPort *port = nullptr;
+    unsigned vendorReply = 0;          // be211bt_vsc: 0 = answer success, 1 = answer "unknown command"
+    OSArray *portLog = nullptr;
+    void appendPortLog(const char *line, bool replaceLast) {
+        IOLog("BE211BTPort: %s\n", line);
+        if (!portLog) return;
+        if (replaceLast && portLog->getCount()) portLog->removeObject(portLog->getCount() - 1);
+        if (portLog->getCount() >= 128) portLog->removeObject(0);
+        if (auto str = OSString::withCString(line)) { portLog->setObject(str); str->release(); }
+        if (auto copy = OSArray::withArray(portLog)) { setProperty("PortLog", copy); copy->release(); }
+    }
+    void enterPort();
+    void portDown(const char *why);    // lock held
+    void portTeardownFired();
     void appendLog(const char *line) {
         if (!diagLog) return;
         if (diagLog->getCount() >= 64) diagLog->removeObject(0);
@@ -228,8 +268,9 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-5 (staged 0-3, stage 4 = live HCI for be211ctl, no bluetoothd, uptime stamps)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-6 (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd)");
     diagLog = OSArray::withCapacity(64);
+    portLog = OSArray::withCapacity(128);
     num("StartUptimeMs", uptimeMs(), 64);
     setProperty("FirmwareSet", "intel/ibt-00a0-01a1 (iml, pci.sfi, pci.ddc)");
 
@@ -265,12 +306,17 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     PE_parse_boot_argn("be211bt_live", &liveSeconds, sizeof(liveSeconds));
     if (liveSeconds < 30) liveSeconds = 30;
     if (liveSeconds > 3600) liveSeconds = 3600;
+    PE_parse_boot_argn("be211bt_vsc", &vendorReply, sizeof(vendorReply));
+    if (vendorReply > 1) vendorReply = 1;
     if (lock && !off) {
         worker = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
             static_cast<BE211BluetoothDiag *>(a)->run();
         }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
         liveTimer = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
             static_cast<BE211BluetoothDiag *>(a)->liveTimerFired();
+        }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        portTeardown = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
+            static_cast<BE211BluetoothDiag *>(a)->portTeardownFired();
         }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
         // Live mode must never run across sleep, restart or power off.
         powerNotifier = registerPrioritySleepWakeInterest(&BE211BluetoothDiag::powerMessage, this);
@@ -300,6 +346,8 @@ void BE211BluetoothDiag::cleanup() {
     if (powerNotifier) { powerNotifier->remove(); powerNotifier = nullptr; }
     if (worker) { thread_call_cancel_wait(worker); thread_call_free(worker); worker = nullptr; }
     if (liveTimer) { thread_call_cancel_wait(liveTimer); thread_call_free(liveTimer); liveTimer = nullptr; }
+    if (portTeardown) { thread_call_cancel_wait(portTeardown); thread_call_free(portTeardown); portTeardown = nullptr; }
+    portTeardownFired();
     if (device) { device->release(); device = nullptr; }
 }
 void BE211BluetoothDiag::stop(IOService *provider) { cleanup(); IOService::stop(provider); }
@@ -307,6 +355,7 @@ void BE211BluetoothDiag::free() {
     cleanup();
     if (lock) { IOLockFree(lock); lock = nullptr; }
     if (diagLog) { diagLog->release(); diagLog = nullptr; }
+    if (portLog) { portLog->release(); portLog = nullptr; }
     IOService::free();
 }
 
@@ -348,7 +397,7 @@ void BE211BluetoothDiag::diagnose() {
     // "shared hardware reset"; Linux does it while iwlwifi runs, but itlwm's
     // ScP support is new, so stage 0 vs 1 tells whether it disturbs Wi-Fi.
     unsigned stage = 1; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
-    if (stage > 4) stage = 4;
+    if (stage > 5) stage = 5;
     num("StageLimit", stage);
     unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
     setProperty("DebugOutputMode", dbgWifi ? "wifi-dbgc (mode 6, no host buffer)" : "host-dram (mode 1, 16x256 KB)");
@@ -571,7 +620,10 @@ void BE211BluetoothDiag::diagnose() {
     const char *result = transaction();
     if (mapper) mapper->release();
     report(result);
-    if (stage >= 4 && !strcmp(result, "PASS-operational-firmware-and-HCI-queries")) { enterLive(); return; }
+    if (stage >= 4 && !strcmp(result, "PASS-operational-firmware-and-HCI-queries")) {
+        if (stage == 5) enterPort(); else enterLive();
+        return;
+    }
     liveState = LiveNotStarted;
     shutdownController();
 }
@@ -672,7 +724,8 @@ void BE211BluetoothDiag::enterLive() {
 
 // Lock held.
 void BE211BluetoothDiag::leaveLive(const char *why) {
-    if (liveState != LiveOn) return;
+    if (liveState != LiveOn && liveState != LivePort) return;
+    if (liveState == LivePort) portDown(why);
     liveState = LiveStopped;
     if (io) io->ring = nullptr;
     setProperty("LiveMode", false);
@@ -821,4 +874,617 @@ IOReturn BE211BluetoothDiag::newUserClient(task_t task, void *security, UInt32 t
     }
     *handler = client;
     return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------------------
+// DIAG-6 port mode (be211bt_stage=5): /dev/cu.BLTH for bluetoothd.
+//
+// bluetoothd 15.8.2 on this machine picks its UART transport ("H4BC") and
+// opens /dev/cu.BLTH, retrying for 15 seconds after each start. IOSerialFamily's
+// IOSerialBSDClient makes that node from the IORS232SerialStreamSync nub
+// below (IOTTYBaseName "BLTH", empty suffix). Everything here runs under the
+// driver's one lock; blocked tty calls sleep on that lock.
+// ---------------------------------------------------------------------------
+
+template <unsigned N> struct BTByteRing {
+    uint8_t data[N]; unsigned head, count;
+    unsigned space() const { return N - count; }
+    void clear() { head = count = 0; }
+    unsigned put(const uint8_t *p, unsigned n) {
+        if (n > space()) n = space();
+        for (unsigned i = 0; i < n; i++) data[(head + count + i) % N] = p[i];
+        count += n; return n;
+    }
+    void putVolatile(const volatile uint8_t *p, unsigned n) {   // caller checked space()
+        for (unsigned i = 0; i < n; i++) data[(head + count + i) % N] = p[i];
+        count += n;
+    }
+    unsigned get(uint8_t *out, unsigned n) {
+        if (n > count) n = count;
+        for (unsigned i = 0; i < n; i++) out[i] = data[(head + i) % N];
+        head = (head + n) % N; count -= n; return n;
+    }
+};
+
+struct BTPortQueues {
+    static constexpr unsigned RXSize = 65536, TXSize = 16384;
+    BTByteRing<RXSize> rx;             // H4 bytes for bluetoothd (whole frames only)
+    BTByteRing<TXSize> tx;             // bytes from bluetoothd, not yet framed
+    uint8_t frame[BTWire::MaxFrame + 8];
+    unsigned have, need;               // H4 deframer
+    bool ready, logged;                // a whole frame waits to be sent
+    // Counters (whole boot).
+    uint64_t txBytes, rxBytes;
+    unsigned txFrames[6], rxFrames[6]; // by H4 type 1..5
+    unsigned vendorAnswered, rxDropped, badBytes, oversizeFrames, busyWaits;
+    uint8_t badCapture[32]; unsigned badCaptured;
+    struct Entry { uint16_t code; uint16_t vendor; unsigned count; };
+    Entry commands[64]; unsigned commandKinds;
+    Entry events[48]; unsigned eventKinds;
+    uint16_t lastVendorLogged; unsigned vendorRepeat;   // folds bursts such as patch RAM writes
+    uint32_t unknownEvents[4]; unsigned unknownEventCount;
+};
+
+class BE211BluetoothPort : public IOSerialDriverSync {
+    OSDeclareDefaultStructors(BE211BluetoothPort)
+    friend class BE211BluetoothDiag;
+    BE211BluetoothDiag *owner = nullptr;
+    IORS232SerialStreamSync *nub = nullptr;
+    thread_call_t poll = nullptr;
+    BTPortQueues *q = nullptr;
+    bool live = false;
+    UInt32 state = 0;
+    unsigned baud = 115200, dataSize = 8, stopBits = 2, parity = 1, flow = 0, latency = 0;
+    unsigned opens = 0, baudChanges = 0, ticks = 0;
+    uint64_t openedAt = 0;
+
+    IOLock *lk() const { return owner->lock; }
+    void wake() { IOLockWakeup(lk(), &state, false); }
+    void log(bool replaceLast, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+    void updateQueueState();
+    IOReturn watchLocked(UInt32 *wanted, UInt32 mask);
+    void resetDeframer() { q->have = q->need = 0; q->ready = q->logged = false; }
+    void count(BTPortQueues::Entry *table, unsigned &kinds, unsigned capacity, uint16_t code, bool vendor);
+    void feed();
+    bool sendFrame();
+    void answerVendor(uint16_t op, const uint8_t *param, unsigned length);
+    void drain();
+    void fatal(const char *why);
+    void armPoll();
+    void pollFired();
+    void publish();
+    void deliver(unsigned type, const volatile uint8_t *p, unsigned n);
+public:
+    static void sink(void *context, unsigned type, const volatile uint8_t *p, unsigned n) {
+        static_cast<BE211BluetoothPort *>(context)->deliver(type, p, n);
+    }
+    bool setup(BE211BluetoothDiag *driver);
+    void deactivate(const char *why);   // lock held
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+    IOReturn acquirePort(bool sleep, void *refCon) override;
+    IOReturn releasePort(void *refCon) override;
+    IOReturn setState(UInt32 newState, UInt32 mask, void *refCon) override;
+    UInt32 getState(void *refCon) override;
+    IOReturn watchState(UInt32 *wanted, UInt32 mask, void *refCon) override;
+    UInt32 nextEvent(void *refCon) override;
+    IOReturn executeEvent(UInt32 event, UInt32 data, void *refCon) override;
+    IOReturn requestEvent(UInt32 event, UInt32 *data, void *refCon) override;
+    IOReturn enqueueEvent(UInt32 event, UInt32 data, bool sleep, void *refCon) override;
+    IOReturn dequeueEvent(UInt32 *event, UInt32 *data, bool sleep, void *refCon) override;
+    IOReturn enqueueData(UInt8 *buffer, UInt32 size, UInt32 *count, bool sleep, void *refCon) override;
+    IOReturn dequeueData(UInt8 *buffer, UInt32 size, UInt32 *count, UInt32 min, void *refCon) override;
+};
+OSDefineMetaClassAndStructors(BE211BluetoothPort, IOSerialDriverSync)
+
+// Modem lines bluetoothd may look at: always "connected, clear to send".
+static constexpr UInt32 kPortLinesIn = PD_RS232_S_CTS | PD_RS232_S_DSR | PD_RS232_S_CAR;
+static constexpr UInt32 kPortQueueBits = PD_S_TXQ_MASK | PD_S_RXQ_MASK;
+
+void BE211BluetoothPort::log(bool replaceLast, const char *fmt, ...) {
+    char text[160], line[192];
+    va_list ap; va_start(ap, fmt); vsnprintf(text, sizeof(text), fmt, ap); va_end(ap);
+    uint64_t ms = uptimeMs();
+    snprintf(line, sizeof(line), "[%llu.%03llu] %s", ms / 1000, ms % 1000, text);
+    if (!replaceLast) q->vendorRepeat = 0, q->lastVendorLogged = 0;
+    owner->appendPortLog(line, replaceLast);
+}
+
+bool BE211BluetoothPort::setup(BE211BluetoothDiag *driver) {
+    if (!init()) return false;
+    q = static_cast<BTPortQueues *>(IOMalloc(sizeof(BTPortQueues)));
+    if (!q) return false;
+    bzero(q, sizeof(BTPortQueues));
+    poll = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
+        static_cast<BE211BluetoothPort *>(a)->pollFired();
+    }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    if (!poll) return false;
+    owner = driver; owner->retain();
+    live = true;
+    return true;
+}
+
+bool BE211BluetoothPort::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    // Not named "BLTH": on real Macs that is the ACPI device bluetoothd may use
+    // for power control. bluetoothd already picks UART here from the board-id.
+    nub = new IORS232SerialStreamSync;
+    if (!nub || !nub->init(nullptr, this) || !nub->attach(this)) {
+        if (nub) { nub->release(); nub = nullptr; }
+        return false;
+    }
+    nub->setProperty(kIOTTYBaseNameKey, "BLTH");
+    nub->setProperty(kIOTTYSuffixKey, "");
+    registerService();
+    nub->registerService();
+    return true;
+}
+
+void BE211BluetoothPort::stop(IOService *provider) {
+    if (nub) { nub->release(); nub = nullptr; }
+    IOService::stop(provider);
+}
+
+void BE211BluetoothPort::free() {
+    if (poll) { thread_call_cancel_wait(poll); thread_call_free(poll); poll = nullptr; }
+    if (nub) { nub->release(); nub = nullptr; }
+    if (q) { IOFree(q, sizeof(BTPortQueues)); q = nullptr; }
+    if (owner) { owner->release(); owner = nullptr; }
+    IOSerialDriverSync::free();
+}
+
+// Lock held. The controller is gone (sleep, error, be211ctl stop, driver stop).
+void BE211BluetoothPort::deactivate(const char *why) {
+    if (!live) return;
+    live = false;
+    if (owner->io) { owner->io->sink = nullptr; owner->io->sinkContext = nullptr; }
+    state &= ~PD_S_ACTIVE;
+    log(false, "port down: %s", why);
+    publish();
+    wake();
+}
+
+void BE211BluetoothPort::updateQueueState() {
+    UInt32 s = state & ~kPortQueueBits;
+    unsigned rx = q->rx.count, tx = q->tx.count;
+    if (!rx) s |= PD_S_RXQ_EMPTY;
+    if (rx <= BTPortQueues::RXSize / 4) s |= PD_S_RXQ_LOW_WATER;
+    if (rx >= BTPortQueues::RXSize * 3 / 4) s |= PD_S_RXQ_HIGH_WATER;
+    if (!q->rx.space()) s |= PD_S_RXQ_FULL;
+    if (!tx) s |= PD_S_TXQ_EMPTY;
+    if (tx <= BTPortQueues::TXSize / 4) s |= PD_S_TXQ_LOW_WATER;
+    if (tx >= BTPortQueues::TXSize * 3 / 4) s |= PD_S_TXQ_HIGH_WATER;
+    if (!q->tx.space()) s |= PD_S_TXQ_FULL;
+    if (s != state) { state = s; wake(); }
+}
+
+// Same rule as Apple's serial drivers: return as soon as any bit in mask has
+// the wanted value. Unless the caller watches PD_S_ACTIVE itself, the port
+// going inactive ends the wait with kIOReturnIOError.
+IOReturn BE211BluetoothPort::watchLocked(UInt32 *wanted, UInt32 mask) {
+    UInt32 want = *wanted; bool autoActive = false;
+    if (!(mask & (PD_S_ACQUIRED | PD_S_ACTIVE))) { want &= ~PD_S_ACTIVE; mask |= PD_S_ACTIVE; autoActive = true; }
+    for (;;) {
+        UInt32 found = (want ^ ~state) & mask;
+        if (found) {
+            *wanted = state;
+            return (autoActive && (found & PD_S_ACTIVE)) ? kIOReturnIOError : kIOReturnSuccess;
+        }
+        int w = IOLockSleep(lk(), &state, THREAD_INTERRUPTIBLE);
+        if (w == THREAD_INTERRUPTED) return kIOReturnAborted;
+        if (w == THREAD_TIMED_OUT) return kIOReturnTimeout;
+    }
+}
+
+void BE211BluetoothPort::count(BTPortQueues::Entry *table, unsigned &kinds, unsigned capacity, uint16_t code, bool vendor) {
+    for (unsigned i = 0; i < kinds; i++) if (table[i].code == code) { ++table[i].count; return; }
+    if (kinds < capacity) table[kinds++] = { code, uint16_t(vendor), 1 };
+}
+
+// Moves bytes from the TX ring into the H4 deframer until one frame is whole.
+void BE211BluetoothPort::feed() {
+    while (!q->ready && q->tx.count) {
+        uint8_t b; q->tx.get(&b, 1);
+        if (!q->have) {
+            if (b == 1 || b == 2 || b == 3 || b == 5) { q->frame[0] = b; q->have = 1; continue; }
+            if (q->badCaptured < sizeof(q->badCapture)) q->badCapture[q->badCaptured++] = b;
+            if (!q->badBytes++) log(false, "bytes that are not H4 framing, first 0x%02x (see PortBadTXBytes)", b);
+            continue;
+        }
+        q->frame[q->have++] = b;
+        unsigned type = q->frame[0], header = (type == 1 || type == 3) ? 3 : 4;
+        if (q->have == 1 + header) {
+            unsigned length = (type == 1 || type == 3) ? q->frame[3]
+                            : type == 2 ? (q->frame[3] | (q->frame[4] << 8))
+                            : (q->frame[3] | ((q->frame[4] & 0x3f) << 8));
+            q->need = 1 + header + length;
+            if (q->need > BTWire::MaxFrame) {
+                if (!q->oversizeFrames++) log(false, "frame type %u length %u is too long, dropped", type, length);
+                resetDeframer(); continue;
+            }
+        }
+        if (q->have > header && q->have == q->need) q->ready = true;
+    }
+}
+
+static void hexBytes(const uint8_t *p, unsigned n, char *out, unsigned size) {
+    unsigned used = 0; out[0] = 0;
+    for (unsigned i = 0; i < n && used + 4 < size; i++) used += snprintf(out + used, size - used, i ? " %02x" : "%02x", p[i]);
+}
+
+// Broadcom vendor command: never sent to the Intel controller. Answered with
+// a Command Complete; a few that return data get zero-filled return values of
+// the length Linux btbcm.c expects.
+void BE211BluetoothPort::answerVendor(uint16_t op, const uint8_t *param, unsigned length) {
+    ++q->vendorAnswered;
+    count(q->commands, q->commandKinds, 64, op, true);
+    uint8_t status = owner->vendorReply ? 0x01 : 0x00;
+    unsigned extra = 0;
+    if (!status) {
+        if (op == 0xfc79) extra = 6;          // Read Verbose Config Version Info
+        else if (op == 0xfc6e) extra = 8;     // Read Controller Features
+        else if (op == 0xfc5a) extra = 4;     // Read USB Product
+    }
+    uint8_t ev[1 + 2 + 4 + 8] = {};
+    ev[0] = 4; ev[1] = 0x0e; ev[2] = uint8_t(4 + extra);
+    ev[3] = 1; ev[4] = uint8_t(op); ev[5] = uint8_t(op >> 8); ev[6] = status;
+    unsigned total = 7 + extra;
+    if (q->rx.space() >= total) {
+        q->rx.put(ev, total); q->rxBytes += total; ++q->rxFrames[4];
+    } else ++q->rxDropped;
+    // Log: opcode, length and the first parameter bytes. Write BD_ADDR (0xfc01)
+    // and anything exactly 6 bytes long could be an address: never shown.
+    if (op == q->lastVendorLogged && q->vendorRepeat) {
+        ++q->vendorRepeat;
+        log(true, "vsc 0x%04x (%u B) answered here, status 0x%02x, x%u in a row", op, length, status, q->vendorRepeat);
+        q->lastVendorLogged = op;
+        return;
+    }
+    char hex[40];
+    if (op == 0xfc01 || length == 6) snprintf(hex, sizeof(hex), "hidden");
+    else hexBytes(param, length < 8 ? length : 8, hex, sizeof(hex));
+    log(false, "vsc 0x%04x (%u B: %s%s) answered here, status 0x%02x", op, length, hex, length > 8 && op != 0xfc01 ? " ..." : "", status);
+    q->lastVendorLogged = op; q->vendorRepeat = 1;
+}
+
+// Returns true when the frame was taken (sent, or answered here).
+bool BE211BluetoothPort::sendFrame() {
+    auto hci = owner->hci;
+    const uint8_t *f = q->frame; unsigned n = q->need;
+    if (f[0] == 1) {
+        uint16_t op = uint16_t(f[1] | (f[2] << 8));
+        if ((op >> 10) == 0x3f) { answerVendor(op, f + 4, f[3]); return true; }
+        if (!q->logged) {
+            q->logged = true;
+            count(q->commands, q->commandKinds, 64, op, false);
+            log(false, "cmd 0x%04x (%u B) -> controller", op, unsigned(f[3]));
+        }
+    }
+    if (!hci->txDone || hci->standardResetPending) { ++q->busyWaits; return false; }
+    if (!hci->raw(f, n)) {
+        if (hci->error) fatal(hci->error);
+        else ++q->busyWaits;
+        return false;
+    }
+    q->txBytes += n; if (f[0] <= 5) ++q->txFrames[f[0]];
+    return true;
+}
+
+void BE211BluetoothPort::fatal(const char *why) {
+    char text[96]; snprintf(text, sizeof(text), "port-mode-HCI-error: %s", why);
+    log(false, "controller error: %s", why);
+    owner->setProperty("HCIError", why);
+    owner->leaveLive(text);    // calls deactivate(); live is false afterwards
+}
+
+// Lock held: collect controller packets, then send what bluetoothd wrote.
+void BE211BluetoothPort::drain() {
+    for (unsigned i = 0; live && i < 64; i++) {
+        if (!owner->hci->consume()) { fatal(owner->hci->error ? owner->hci->error : "consume-failed"); return; }
+        feed();
+        if (!q->ready) break;
+        if (!sendFrame()) break;
+        resetDeframer();
+    }
+    if (live) updateQueueState();
+}
+
+void BE211BluetoothPort::armPoll() {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(poll, deadline);
+}
+
+void BE211BluetoothPort::pollFired() {
+    IOLockLock(lk());
+    if (live && (state & PD_S_ACQUIRED)) {
+        drain();
+        if (++ticks % 1000 == 0) publish();
+        if (live && (state & PD_S_ACQUIRED)) armPoll();
+    }
+    IOLockUnlock(lk());
+}
+
+// Lock held. Controller packet -> H4 bytes for bluetoothd.
+void BE211BluetoothPort::deliver(unsigned type, const volatile uint8_t *p, unsigned n) {
+    if (!(state & PD_S_ACQUIRED)) return;   // nobody has the port open: drop
+    if (type == 4 && n >= 2) {
+        uint8_t code = p[0];
+        count(q->events, q->eventKinds, 48, code, false);
+        if (code == 0x0e && n >= 6)
+            log(false, "  <- complete 0x%04x status 0x%02x", unsigned(p[3] | (p[4] << 8)), unsigned(p[5]));
+        else if (code == 0x0f && n >= 6)
+            log(false, "  <- status 0x%04x status 0x%02x", unsigned(p[4] | (p[5] << 8)), unsigned(p[2]));
+        else if (code == 0x10 && n >= 3)
+            log(false, "  <- hardware error 0x%02x", unsigned(p[2]));
+        else if (code == 0xff && n >= 3)
+            log(false, "  <- vendor event, sub 0x%02x, %u B", unsigned(p[2]), n);
+    }
+    if (q->rx.space() < n + 1) {
+        if (!q->rxDropped++) log(false, "bluetoothd is not reading: packets dropped");
+        return;
+    }
+    uint8_t t = uint8_t(type);
+    q->rx.put(&t, 1); q->rx.putVolatile(p, n);
+    q->rxBytes += n + 1; if (type <= 5) ++q->rxFrames[type];
+    updateQueueState();
+}
+
+void BE211BluetoothPort::publish() {
+    auto o = owner;
+    o->num("PortOpenCount", opens); o->num("PortBaudRate", baud); o->num("PortBaudChanges", baudChanges);
+    o->num("PortTXBytes", q->txBytes, 64); o->num("PortRXBytes", q->rxBytes, 64);
+    o->num("PortTXCommands", q->txFrames[1]); o->num("PortTXACL", q->txFrames[2]);
+    o->num("PortTXSCO", q->txFrames[3]); o->num("PortTXISO", q->txFrames[5]);
+    o->num("PortRXEvents", q->rxFrames[4]); o->num("PortRXACL", q->rxFrames[2]);
+    o->num("PortRXSCO", q->rxFrames[3]); o->num("PortRXISO", q->rxFrames[5]);
+    o->num("PortVendorAnswered", q->vendorAnswered); o->num("PortRXDropped", q->rxDropped);
+    o->num("PortBadTXByteCount", q->badBytes); o->num("PortOversizeFrames", q->oversizeFrames);
+    o->num("PortBusyWaits", q->busyWaits);
+    if (q->badCaptured) o->setProperty("PortBadTXBytes", q->badCapture, q->badCaptured);
+    if (auto list = OSArray::withCapacity(q->commandKinds)) {
+        for (unsigned i = 0; i < q->commandKinds; i++) {
+            char t[48]; auto &e = q->commands[i];
+            snprintf(t, sizeof(t), "0x%04x x%u%s", e.code, e.count, e.vendor ? " (vendor, answered here)" : "");
+            if (auto s = OSString::withCString(t)) { list->setObject(s); s->release(); }
+        }
+        o->setProperty("PortCommandSummary", list); list->release();
+    }
+    if (auto list = OSArray::withCapacity(q->eventKinds)) {
+        for (unsigned i = 0; i < q->eventKinds; i++) {
+            char t[24]; snprintf(t, sizeof(t), "0x%02x x%u", q->events[i].code, q->events[i].count);
+            if (auto s = OSString::withCString(t)) { list->setObject(s); s->release(); }
+        }
+        o->setProperty("PortEventSummary", list); list->release();
+    }
+    if (q->unknownEventCount) o->setProperty("PortUnknownSerialEvents", q->unknownEvents, q->unknownEventCount * 4);
+}
+
+IOReturn BE211BluetoothPort::acquirePort(bool sleep, void *) {
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    while (live && (state & PD_S_ACQUIRED)) {
+        if (!sleep) { r = kIOReturnExclusiveAccess; break; }
+        int w = IOLockSleep(lk(), &state, THREAD_INTERRUPTIBLE);
+        if (w == THREAD_INTERRUPTED) { r = kIOReturnAborted; break; }
+    }
+    if (r == kIOReturnSuccess && !live) r = kIOReturnNotOpen;
+    if (r == kIOReturnSuccess) {
+        // Drop whatever the controller sent while nobody had the port open.
+        if (!owner->hci->consume()) { fatal(owner->hci->error ? owner->hci->error : "consume-failed"); r = kIOReturnNotOpen; }
+    }
+    if (r == kIOReturnSuccess) {
+        q->rx.clear(); q->tx.clear(); resetDeframer();
+        state = PD_S_ACQUIRED | kPortLinesIn;
+        updateQueueState();
+        ++opens; openedAt = uptimeMs(); ticks = 0;
+        owner->setProperty("PortState", "open");
+        log(false, "port opened (#%u)", opens);
+        armPoll();
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+IOReturn BE211BluetoothPort::releasePort(void *) {
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    if (!(state & PD_S_ACQUIRED)) r = kIOReturnNotOpen;
+    else {
+        uint64_t ms = uptimeMs() - openedAt;
+        log(false, "port closed after %llu.%03llu s", ms / 1000, ms % 1000);
+        state = 0;
+        q->rx.clear(); q->tx.clear(); resetDeframer();
+        if (live) owner->setProperty("PortState", "closed (waiting for bluetoothd)");
+        publish();
+        wake();
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+IOReturn BE211BluetoothPort::setState(UInt32 newState, UInt32 mask, void *) {
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    if (!(state & PD_S_ACQUIRED)) r = kIOReturnNotOpen;
+    else {
+        // Acquired/active and the queue bits are ours; input lines stay asserted.
+        mask &= ~(PD_S_ACQUIRED | PD_S_ACTIVE | kPortQueueBits | kPortLinesIn);
+        UInt32 s = (state & ~mask) | (newState & mask);
+        if (s != state) { state = s; wake(); }
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+UInt32 BE211BluetoothPort::getState(void *) {
+    IOLockLock(lk());
+    UInt32 s = state;
+    IOLockUnlock(lk());
+    return s;
+}
+
+IOReturn BE211BluetoothPort::watchState(UInt32 *wanted, UInt32 mask, void *) {
+    if (!wanted) return kIOReturnBadArgument;
+    if (!mask) return kIOReturnSuccess;
+    IOLockLock(lk());
+    IOReturn r = watchLocked(wanted, mask);
+    IOLockUnlock(lk());
+    return r;
+}
+
+UInt32 BE211BluetoothPort::nextEvent(void *) { return PD_E_EOQ; }
+
+IOReturn BE211BluetoothPort::executeEvent(UInt32 event, UInt32 data, void *) {
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    switch (event) {
+    case PD_E_ACTIVE:
+        if (data) {
+            if (!live || !(state & PD_S_ACQUIRED)) r = kIOReturnNotOpen;
+            else if (!(state & PD_S_ACTIVE)) { state |= PD_S_ACTIVE; wake(); }
+        } else if (state & PD_S_ACTIVE) { state &= ~PD_S_ACTIVE; wake(); }
+        break;
+    case PD_E_DATA_RATE: case PD_E_RX_DATA_RATE:
+        if ((data >> 1) != baud) { baud = data >> 1; ++baudChanges; log(false, "baud %u", baud); }
+        break;
+    case PD_E_DATA_SIZE: case PD_E_RX_DATA_SIZE: dataSize = data >> 1; break;
+    case PD_E_DATA_INTEGRITY: case PD_E_RX_DATA_INTEGRITY: parity = data; break;
+    case PD_RS232_E_STOP_BITS: case PD_RS232_E_RX_STOP_BITS: stopBits = data >> 1; break;
+    case PD_E_FLOW_CONTROL: flow = data; break;
+    case PD_E_DATA_LATENCY: latency = data; break;
+    case PD_E_TXQ_FLUSH: q->tx.clear(); resetDeframer(); updateQueueState(); break;
+    case PD_E_RXQ_FLUSH: q->rx.clear(); updateQueueState(); break;
+    case PD_RS232_E_LINE_BREAK: log(false, "line break %s", data ? "on" : "off"); break;
+    case PD_E_TXQ_SIZE: case PD_E_RXQ_SIZE: case PD_E_TXQ_LOW_WATER: case PD_E_RXQ_LOW_WATER:
+    case PD_E_TXQ_HIGH_WATER: case PD_E_RXQ_HIGH_WATER: case PD_E_DELAY: case PD_E_EXTERNAL_CLOCK_MODE:
+    case PD_RS232_E_XON_BYTE: case PD_RS232_E_XOFF_BYTE: case PD_RS232_E_MIN_LATENCY:
+        break;   // accepted; the queues keep their own sizes
+    default: {
+        // Accept anything else so tcsetattr never fails, but record it once.
+        bool seen = false;
+        for (unsigned i = 0; i < q->unknownEventCount; i++) seen = seen || q->unknownEvents[i] == event;
+        if (!seen && q->unknownEventCount < 4) { q->unknownEvents[q->unknownEventCount++] = event; log(false, "serial event 0x%x accepted", unsigned(event)); }
+        break;
+    }
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+IOReturn BE211BluetoothPort::requestEvent(UInt32 event, UInt32 *data, void *) {
+    if (!data) return kIOReturnBadArgument;
+    IOLockLock(lk());
+    switch (event) {
+    case PD_E_ACTIVE: *data = (state & PD_S_ACTIVE) ? 1 : 0; break;
+    case PD_E_DATA_RATE: case PD_E_RX_DATA_RATE: *data = baud << 1; break;
+    case PD_E_DATA_SIZE: case PD_E_RX_DATA_SIZE: *data = dataSize << 1; break;
+    case PD_E_DATA_INTEGRITY: case PD_E_RX_DATA_INTEGRITY: *data = parity; break;
+    case PD_RS232_E_STOP_BITS: case PD_RS232_E_RX_STOP_BITS: *data = stopBits << 1; break;
+    case PD_E_FLOW_CONTROL: *data = flow; break;
+    case PD_E_DATA_LATENCY: *data = latency; break;
+    case PD_E_TXQ_SIZE: *data = BTPortQueues::TXSize; break;
+    case PD_E_RXQ_SIZE: *data = BTPortQueues::RXSize; break;
+    case PD_E_TXQ_LOW_WATER: *data = BTPortQueues::TXSize / 4; break;
+    case PD_E_RXQ_LOW_WATER: *data = BTPortQueues::RXSize / 4; break;
+    case PD_E_TXQ_HIGH_WATER: *data = BTPortQueues::TXSize * 3 / 4; break;
+    case PD_E_RXQ_HIGH_WATER: *data = BTPortQueues::RXSize * 3 / 4; break;
+    case PD_E_TXQ_AVAILABLE: *data = q->tx.space(); break;
+    case PD_E_RXQ_AVAILABLE: *data = q->rx.count; break;
+    default: *data = 0; break;
+    }
+    IOLockUnlock(lk());
+    return kIOReturnSuccess;
+}
+
+IOReturn BE211BluetoothPort::enqueueEvent(UInt32 event, UInt32 data, bool, void *refCon) {
+    return executeEvent(event, data, refCon);
+}
+
+IOReturn BE211BluetoothPort::dequeueEvent(UInt32 *event, UInt32 *data, bool, void *) {
+    if (event) *event = PD_E_EOQ;
+    if (data) *data = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn BE211BluetoothPort::enqueueData(UInt8 *buffer, UInt32 size, UInt32 *count, bool sleep, void *) {
+    if (!count || (!buffer && size)) return kIOReturnBadArgument;
+    *count = 0;
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    if (!live || !(state & PD_S_ACTIVE)) r = kIOReturnNotOpen;
+    else {
+        *count = q->tx.put(buffer, size);
+        drain();
+        while (r == kIOReturnSuccess && *count < size && sleep) {
+            UInt32 want = PD_S_TXQ_LOW_WATER;
+            r = watchLocked(&want, PD_S_TXQ_LOW_WATER);
+            if (r == kIOReturnSuccess && live) { *count += q->tx.put(buffer + *count, size - *count); drain(); }
+        }
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+IOReturn BE211BluetoothPort::dequeueData(UInt8 *buffer, UInt32 size, UInt32 *count, UInt32 min, void *) {
+    if (!count || (!buffer && size)) return kIOReturnBadArgument;
+    *count = 0;
+    IOLockLock(lk());
+    IOReturn r = kIOReturnSuccess;
+    if (!(state & PD_S_ACTIVE)) r = kIOReturnNotOpen;
+    else for (;;) {
+        *count += q->rx.get(buffer + *count, size - *count);
+        updateQueueState();
+        if (*count >= min || *count >= size) break;
+        UInt32 want = 0;
+        r = watchLocked(&want, PD_S_RXQ_EMPTY);   // wait until something arrives
+        if (r != kIOReturnSuccess) break;
+    }
+    IOLockUnlock(lk());
+    return r;
+}
+
+// Lock held. The controller is up in operational firmware; offer it to bluetoothd.
+void BE211BluetoothDiag::enterPort() {
+    auto p = io && hci ? new BE211BluetoothPort : nullptr;
+    if (!p || !p->setup(this)) {
+        if (p) { p->live = false; p->release(); }
+        liveState = LiveNotStarted; phase("DiagPhase", "port-setup-failed"); shutdownController(); return;
+    }
+    port = p;
+    liveState = LivePort;
+    io->sinkContext = p; io->sink = &BE211BluetoothPort::sink;
+    if (!p->attach(this)) {
+        io->sink = nullptr; io->sinkContext = nullptr; p->live = false; port = nullptr; p->release();
+        liveState = LiveNotStarted; phase("DiagPhase", "port-attach-failed"); shutdownController(); return;
+    }
+    if (!p->start(this)) {
+        io->sink = nullptr; io->sinkContext = nullptr; p->live = false; port = nullptr;
+        p->detach(this); p->release();
+        liveState = LiveNotStarted; phase("DiagPhase", "port-start-failed"); shutdownController(); return;
+    }
+    num("PortVendorReplyMode", vendorReply);
+    setProperty("PortState", "waiting for bluetoothd");
+    setProperty("LiveMode", true);
+    phase("DiagPhase", "port (/dev/cu.BLTH for bluetoothd)");
+    p->log(false, "port ready: /dev/cu.BLTH, vendor commands answered with status 0x%02x", vendorReply ? 1 : 0);
+}
+
+// Lock held, from leaveLive(). The port object stays until portTeardownFired().
+void BE211BluetoothDiag::portDown(const char *why) {
+    if (port) port->deactivate(why);
+    char text[96]; snprintf(text, sizeof(text), "down: %s", why);
+    setProperty("PortState", text);
+    if (portTeardown && !stopping) thread_call_enter(portTeardown);
+}
+
+// Without the lock: terminating the port calls back into IOSerialBSDClient,
+// which calls the port, which takes the lock.
+void BE211BluetoothDiag::portTeardownFired() {
+    if (!lock) return;
+    IOLockLock(lock);
+    auto p = port; port = nullptr;
+    IOLockUnlock(lock);
+    if (p) { p->terminate(); p->release(); }
 }

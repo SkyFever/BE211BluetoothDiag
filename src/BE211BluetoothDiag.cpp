@@ -46,6 +46,13 @@
 // PortLog leaves out the LE scan loop and 0xfce9 unless be211bt_portlog=1, and
 // ACL flow counters (in-controller packets, stream gaps) are published.
 //
+// Build 8 (plain driver): no boot-args are needed. Defaults are port mode
+// (stage 5), Wi-Fi debug output mode (dbgwifi 1), a 5 s start delay, chip 150,
+// and a reset when the controller is found in an unknown state (force 1). Every
+// diagnostic mode is still there behind its boot-arg. A 100 ms ACL gap is now
+// split by where the packet waited: PortACLGapsBluetoothd (nothing was written)
+// or PortACLGapsPort (it sat in our port for 20 ms or more).
+//
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
 // workflow. Only ScP-specific checks and the standalone flow live here.
@@ -292,7 +299,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-7 (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths, optional Read Local Version rewrite, chip 150 default, quiet PortLog, ACL flow counters)");
+    setProperty("DiagVersion", "BE211-BT-8 (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths, optional Read Local Version rewrite, chip 150 default, quiet PortLog, ACL flow counters; build 8: port mode by default, 5 s start, forced reset of unknown state, gap source counters)");
     diagLog = OSArray::withCapacity(64);
     portLog = OSArray::withCapacity(128);
     num("StartUptimeMs", uptimeMs(), 64);
@@ -323,7 +330,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
 
     device = dev; device->retain();
     lock = IOLockAlloc();
-    unsigned off = 0, delay = 10;
+    unsigned off = 0, delay = 5;
     PE_parse_boot_argn("be211bt_off", &off, sizeof(off));
     PE_parse_boot_argn("be211bt_delay", &delay, sizeof(delay));
     if (delay > 120) delay = 120;
@@ -418,21 +425,24 @@ void BE211BluetoothDiag::diagnose() {
     uint8_t dsbrCmd[2] = { uint8_t(dsbr & 1), uint8_t((dsbr >> 4) & 0xf) };
     num("DSBRValue", dsbr); setProperty("DSBRSource", dsbrSource);
     setProperty("DSBRCommand", dsbrCmd, sizeof(dsbrCmd));
-    unsigned force = 0; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
+    // Port mode is the normal driver: an unknown controller state (for example
+    // after a warm restart) is reset, as Linux does. be211bt_force=0 refuses instead.
+    unsigned force = 1; PE_parse_boot_argn("be211bt_force", &force, sizeof(force));
     // be211bt_dbgwifi=1: current Linux default for this chip. Firmware traces go
     // to the Wi-Fi debug block, and no host debug buffer is given (mode 6, addr 0).
     // be211bt_stage: how far to go. 0 = read registers only: no reset, no ROM
     // start, nothing written to the controller (for checking Wi-Fi side effects).
-    // 1 (default) = ROM alive + ROM version only, no firmware upload.
+    // 1 = ROM alive + ROM version only, no firmware upload.
     // 2 = also IML upload/boot/version + DSBR. 3 = everything.
     // 4 = everything, then stay live for be211ctl (DIAG-5).
+    // 5 (default since build 8) = everything, then /dev/cu.BLTH for bluetoothd.
     // Note: the FUNC_CTRL reset that stage 1+ does is what Linux calls the
     // "shared hardware reset"; Linux does it while iwlwifi runs, but itlwm's
     // ScP support is new, so stage 0 vs 1 tells whether it disturbs Wi-Fi.
-    unsigned stage = 1; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
+    unsigned stage = 5; PE_parse_boot_argn("be211bt_stage", &stage, sizeof(stage));
     if (stage > 5) stage = 5;
     num("StageLimit", stage);
-    unsigned dbgWifi = 0; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
+    unsigned dbgWifi = 1; PE_parse_boot_argn("be211bt_dbgwifi", &dbgWifi, sizeof(dbgWifi));
     setProperty("DebugOutputMode", dbgWifi ? "wifi-dbgc (mode 6, no host buffer)" : "host-dram (mode 1, 16x256 KB)");
 
     // Wake the function to D0 if firmware left it in D3hot.
@@ -960,6 +970,8 @@ struct BTPortQueues {
     unsigned aclBuffers;               // controller ACL packet slots (Read Buffer Size)
     int aclInFlight; unsigned aclInFlightMax, aclCreditFull, completedPackets;
     uint64_t lastAclTxMs; unsigned aclGaps40, aclGaps100, aclGapMaxMs;
+    uint64_t pendingSinceMs;           // when bluetoothd's oldest unsent bytes were written
+    unsigned aclGapsHost, aclGapsPort, aclPortWaitMaxMs;   // 100 ms gaps: who held the data
 };
 
 class BE211BluetoothPort : public IOSerialDriverSync {
@@ -1244,12 +1256,22 @@ bool BE211BluetoothPort::sendFrame() {
                 ++q->aclGaps40;
                 if (gap >= 100) {
                     ++q->aclGaps100;
-                    log(false, "acl tx gap %llu ms (in controller %d/%u)", gap, q->aclInFlight, q->aclBuffers);
+                    // How long this packet sat in the port before going out. Long:
+                    // the port held it (our poll or a busy controller). Short:
+                    // bluetoothd itself wrote nothing during the gap.
+                    uint64_t waited = q->pendingSinceMs && now >= q->pendingSinceMs ? now - q->pendingSinceMs : 0;
+                    if (waited >= 20) {
+                        ++q->aclGapsPort;
+                        if (waited > q->aclPortWaitMaxMs) q->aclPortWaitMaxMs = unsigned(waited);
+                    } else ++q->aclGapsHost;
+                    log(false, "acl tx gap %llu ms (in controller %d/%u, waited in port %llu ms: %s)", gap,
+                        q->aclInFlight, q->aclBuffers, waited, waited >= 20 ? "port" : "bluetoothd");
                 }
                 if (gap > q->aclGapMaxMs) q->aclGapMaxMs = unsigned(gap);
             }
         }
         q->lastAclTxMs = now;
+        if (q->tx.count) q->pendingSinceMs = now;   // the rest arrived no later than now
         ++q->aclInFlight;
         if (unsigned(q->aclInFlight) > q->aclInFlightMax) q->aclInFlightMax = unsigned(q->aclInFlight);
         if (q->aclBuffers && unsigned(q->aclInFlight) >= q->aclBuffers) ++q->aclCreditFull;
@@ -1377,6 +1399,8 @@ void BE211BluetoothPort::publish() {
     o->num("PortACLCreditFull", q->aclCreditFull); o->num("PortCompletedPackets", q->completedPackets);
     o->num("PortACLGaps40ms", q->aclGaps40); o->num("PortACLGaps100ms", q->aclGaps100);
     o->num("PortACLGapMaxMs", q->aclGapMaxMs);
+    o->num("PortACLGapsBluetoothd", q->aclGapsHost); o->num("PortACLGapsPort", q->aclGapsPort);
+    o->num("PortACLPortWaitMaxMs", q->aclPortWaitMaxMs);
     if (q->badCaptured) o->setProperty("PortBadTXBytes", q->badCapture, q->badCaptured);
     if (auto list = OSArray::withCapacity(q->commandKinds)) {
         for (unsigned i = 0; i < q->commandKinds; i++) {
@@ -1550,6 +1574,7 @@ IOReturn BE211BluetoothPort::enqueueData(UInt8 *buffer, UInt32 size, UInt32 *cou
     IOReturn r = kIOReturnSuccess;
     if (!live || !(state & PD_S_ACTIVE)) r = kIOReturnNotOpen;
     else {
+        if (!q->tx.count && !q->have) q->pendingSinceMs = uptimeMs();
         *count = q->tx.put(buffer, size);
         drain();
         while (r == kIOReturnSuccess && *count < size && sleep) {

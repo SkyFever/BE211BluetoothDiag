@@ -40,6 +40,12 @@
 // itself runs in Apple's BlueTool helper, which bluetoothd starts for the
 // UART "boot" script.
 //
+// DIAG-7: be211bt_chip defaults to 150 (0x96 = BCM_4364B3, which bluetoothd
+// accepts and BlueTool maps to this board), the port poll runs at kernel-high
+// thread-call priority, counters are published outside the port lock,
+// PortLog leaves out the LE scan loop and 0xfce9 unless be211bt_portlog=1, and
+// ACL flow counters (in-controller packets, stream gaps) are published.
+//
 // The PCIe transport (rom/layout/irq/hci/firmware-plan headers) is taken
 // unchanged from jkbuha/BE201Bluetooth (GPL-2.0-or-later), pinned in the
 // workflow. Only ScP-specific checks and the standalone flow live here.
@@ -229,7 +235,8 @@ class BE211BluetoothDiag : public IOService {
     // Port mode (stage 5).
     BE211BluetoothPort *port = nullptr;
     unsigned vendorReply = 0;          // be211bt_vsc: 0 = answer success, 1 = answer "unknown command"
-    unsigned vendorChip = 0;           // be211bt_chip: chip id byte in the 0xfc79 answer (0-255)
+    unsigned vendorChip = 150;         // be211bt_chip: chip id byte in the 0xfc79 answer (0-255); 150 = 0x96 = BCM_4364B3
+    unsigned portVerbose = 0;          // be211bt_portlog=1: log every command, LE scan loop and 0xfce9 included
     // be211bt_lv=1: rewrite the controller's Read Local Version (0x1001) answer
     // on its way to bluetoothd. Each field keeps the controller's value unless
     // its boot-arg is given (0xffffffff = keep). Manufacturer defaults to 0x000f
@@ -285,7 +292,7 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     auto dev = OSDynamicCast(IOPCIDevice, provider);
     if (!dev || dev->configRead32(0) != kPCIID) return false;
     if (!IOService::start(provider)) return false;
-    setProperty("DiagVersion", "BE211-BT-DIAG-6c (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths, optional Read Local Version rewrite)");
+    setProperty("DiagVersion", "BE211-BT-DIAG-7 (staged 0-3, stage 4 = live HCI for be211ctl, stage 5 = /dev/cu.BLTH for bluetoothd, bcm_vsc.c reply lengths, optional Read Local Version rewrite, chip 150 default, quiet PortLog, ACL flow counters)");
     diagLog = OSArray::withCapacity(64);
     portLog = OSArray::withCapacity(128);
     num("StartUptimeMs", uptimeMs(), 64);
@@ -326,7 +333,8 @@ bool BE211BluetoothDiag::start(IOService *provider) {
     PE_parse_boot_argn("be211bt_vsc", &vendorReply, sizeof(vendorReply));
     if (vendorReply > 1) vendorReply = 1;
     PE_parse_boot_argn("be211bt_chip", &vendorChip, sizeof(vendorChip));
-    if (vendorChip > 255) vendorChip = 0;
+    if (vendorChip > 255) vendorChip = 150;
+    PE_parse_boot_argn("be211bt_portlog", &portVerbose, sizeof(portVerbose));
     PE_parse_boot_argn("be211bt_lv", &lvRewrite, sizeof(lvRewrite));
     PE_parse_boot_argn("be211bt_mfr", &lvMfr, sizeof(lvMfr));
     PE_parse_boot_argn("be211bt_hciver", &lvHciVer, sizeof(lvHciVer));
@@ -948,6 +956,10 @@ struct BTPortQueues {
     Entry events[48]; unsigned eventKinds;
     uint16_t lastVendorLogged; unsigned vendorRepeat;   // folds bursts such as patch RAM writes
     uint32_t unknownEvents[4]; unsigned unknownEventCount;
+    // ACL flow, from what passes the port (no extra commands are sent).
+    unsigned aclBuffers;               // controller ACL packet slots (Read Buffer Size)
+    int aclInFlight; unsigned aclInFlightMax, aclCreditFull, completedPackets;
+    uint64_t lastAclTxMs; unsigned aclGaps40, aclGaps100, aclGapMaxMs;
 };
 
 class BE211BluetoothPort : public IOSerialDriverSync {
@@ -1003,6 +1015,12 @@ public:
 };
 OSDefineMetaClassAndStructors(BE211BluetoothPort, IOSerialDriverSync)
 
+// Commands bluetoothd repeats all the time once it runs (LE scan cycling, the
+// Broadcom scan-filter multiplexer). Left out of PortLog unless be211bt_portlog=1.
+static bool noisyOpcode(uint16_t op) {
+    return op == 0x200b || op == 0x200c || op == 0x2041 || op == 0x2042 || op == 0xfce9;
+}
+
 // Modem lines bluetoothd may look at: always "connected, clear to send".
 static constexpr UInt32 kPortLinesIn = PD_RS232_S_CTS | PD_RS232_S_DSR | PD_RS232_S_CAR;
 static constexpr UInt32 kPortQueueBits = PD_S_TXQ_MASK | PD_S_RXQ_MASK;
@@ -1023,7 +1041,7 @@ bool BE211BluetoothPort::setup(BE211BluetoothDiag *driver) {
     bzero(q, sizeof(BTPortQueues));
     poll = thread_call_allocate_with_options([](thread_call_param_t a, thread_call_param_t) {
         static_cast<BE211BluetoothPort *>(a)->pollFired();
-    }, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }, this, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
     if (!poll) return false;
     owner = driver; owner->retain();
     live = true;
@@ -1180,6 +1198,7 @@ void BE211BluetoothPort::answerVendor(uint16_t op, const uint8_t *param, unsigne
     } else ++q->rxDropped;
     // Log: opcode, length and the first parameter bytes. Write BD_ADDR (0xfc01)
     // and anything exactly 6 bytes long could be an address: never shown.
+    if (!owner->portVerbose && noisyOpcode(op)) return;
     if (op == q->lastVendorLogged && q->vendorRepeat) {
         ++q->vendorRepeat;
         log(true, "vsc 0x%04x (%u B) answered here, status 0x%02x + %u B, x%u in a row", op, length, status, extra, q->vendorRepeat);
@@ -1204,7 +1223,8 @@ bool BE211BluetoothPort::sendFrame() {
         if (!q->logged) {
             q->logged = true;
             count(q->commands, q->commandKinds, 64, op, false);
-            log(false, "cmd 0x%04x (%u B) -> controller", op, unsigned(f[3]));
+            if (owner->portVerbose || !noisyOpcode(op))
+                log(false, "cmd 0x%04x (%u B) -> controller", op, unsigned(f[3]));
         }
     }
     if (!hci->txDone || hci->standardResetPending) { ++q->busyWaits; return false; }
@@ -1214,6 +1234,26 @@ bool BE211BluetoothPort::sendFrame() {
         return false;
     }
     q->txBytes += n; if (f[0] <= 5) ++q->txFrames[f[0]];
+    if (f[0] == 2) {
+        // ACL from bluetoothd: count packets in the controller and gaps in the
+        // stream (A2DP sends every few ms; a long gap is a stall on the Mac side).
+        uint64_t now = uptimeMs();
+        if (q->lastAclTxMs) {
+            uint64_t gap = now - q->lastAclTxMs;
+            if (gap >= 40 && gap < 1000) {
+                ++q->aclGaps40;
+                if (gap >= 100) {
+                    ++q->aclGaps100;
+                    log(false, "acl tx gap %llu ms (in controller %d/%u)", gap, q->aclInFlight, q->aclBuffers);
+                }
+                if (gap > q->aclGapMaxMs) q->aclGapMaxMs = unsigned(gap);
+            }
+        }
+        q->lastAclTxMs = now;
+        ++q->aclInFlight;
+        if (unsigned(q->aclInFlight) > q->aclInFlightMax) q->aclInFlightMax = unsigned(q->aclInFlight);
+        if (q->aclBuffers && unsigned(q->aclInFlight) >= q->aclBuffers) ++q->aclCreditFull;
+    }
     return true;
 }
 
@@ -1239,17 +1279,23 @@ void BE211BluetoothPort::drain() {
 void BE211BluetoothPort::armPoll() {
     uint64_t deadline = 0;
     clock_interval_to_deadline(1, kMillisecondScale, &deadline);
+    // Kernel-high thread call (see setup): the timer is held to the tightest
+    // timing the public KPI offers, so the 1 ms poll drifts less under load.
     thread_call_enter_delayed(poll, deadline);
 }
 
 void BE211BluetoothPort::pollFired() {
+    bool publishNow = false;
     IOLockLock(lk());
     if (live && (state & PD_S_ACQUIRED)) {
         drain();
-        if (++ticks % 1000 == 0) publish();
+        publishNow = ++ticks % 1000 == 0;
         if (live && (state & PD_S_ACQUIRED)) armPoll();
     }
     IOLockUnlock(lk());
+    // Counters go to the registry outside the port lock, so building the
+    // property arrays never holds up the data path.
+    if (publishNow) publish();
 }
 
 // Lock held. Controller packet -> H4 bytes for bluetoothd.
@@ -1258,8 +1304,24 @@ void BE211BluetoothPort::deliver(unsigned type, const volatile uint8_t *p, unsig
     if (type == 4 && n >= 2) {
         uint8_t code = p[0];
         count(q->events, q->eventKinds, 48, code, false);
-        if (code == 0x0e && n >= 6)
-            log(false, "  <- complete 0x%04x status 0x%02x", unsigned(p[3] | (p[4] << 8)), unsigned(p[5]));
+        if (code == 0x0e && n >= 6) {
+            uint16_t op = uint16_t(p[3] | (p[4] << 8));
+            if (owner->portVerbose || !noisyOpcode(op))
+                log(false, "  <- complete 0x%04x status 0x%02x", unsigned(op), unsigned(p[5]));
+            if (op == 0x1005 && p[5] == 0 && n >= 11) q->aclBuffers = unsigned(p[9] | (p[10] << 8));
+        } else if (code == 0x13 && n >= 3) {
+            // Number Of Completed Packets: handle (2) + count (2) per entry.
+            unsigned handles = p[2];
+            for (unsigned i = 0; i < handles && 3 + 4 * i + 3 < n; i++) {
+                unsigned done = unsigned(p[3 + 4 * i + 2] | (p[3 + 4 * i + 3] << 8));
+                q->completedPackets += done;
+                q->aclInFlight -= int(done);
+                if (q->aclInFlight < 0) q->aclInFlight = 0;
+            }
+        } else if (code == 0x05 && n >= 6)
+            log(false, "  <- disconnected, reason 0x%02x", unsigned(p[5]));
+        else if (code == 0x11)
+            log(false, "  <- flush occurred");
         else if (code == 0x0f && n >= 6)
             log(false, "  <- status 0x%04x status 0x%02x", unsigned(p[4] | (p[5] << 8)), unsigned(p[2]));
         else if (code == 0x10 && n >= 3)
@@ -1311,6 +1373,10 @@ void BE211BluetoothPort::publish() {
     o->num("PortVendorAnswered", q->vendorAnswered); o->num("PortRXDropped", q->rxDropped);
     o->num("PortBadTXByteCount", q->badBytes); o->num("PortOversizeFrames", q->oversizeFrames);
     o->num("PortBusyWaits", q->busyWaits);
+    o->num("PortACLBuffers", q->aclBuffers); o->num("PortACLInControllerMax", q->aclInFlightMax);
+    o->num("PortACLCreditFull", q->aclCreditFull); o->num("PortCompletedPackets", q->completedPackets);
+    o->num("PortACLGaps40ms", q->aclGaps40); o->num("PortACLGaps100ms", q->aclGaps100);
+    o->num("PortACLGapMaxMs", q->aclGapMaxMs);
     if (q->badCaptured) o->setProperty("PortBadTXBytes", q->badCapture, q->badCaptured);
     if (auto list = OSArray::withCapacity(q->commandKinds)) {
         for (unsigned i = 0; i < q->commandKinds; i++) {
